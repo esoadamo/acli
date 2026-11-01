@@ -1,6 +1,6 @@
 # acli
 
-`acli` is a secure container wrapper around agentic CLIs (such as GitHub Copilot CLI, Mistral Vibe, Google Antigravity, Anthropic Claude Code, and OpenAI Codex CLI). It launches agentic tasks inside an isolated Podman dev environment to prevent agents from breaking out ("escaping from jail"), overwriting critical host files, or reading sensitive environment secrets.
+`acli` is a secure container wrapper around agentic CLIs (such as GitHub Copilot CLI, Mistral Vibe, Google Antigravity, Anthropic Claude Code, OpenAI Codex CLI, Cline CLI, and Pi CLI). It launches agentic tasks inside an isolated Podman dev environment to prevent agents from breaking out ("escaping from jail"), overwriting critical host files, or reading sensitive environment secrets.
 
 ---
 
@@ -25,6 +25,7 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
   - **GitHub Copilot CLI** (`copilot`)
   - **Anthropic Claude Code** (`claude`)
   - **OpenAI Codex CLI** (`codex`)
+  - **Cline CLI** (`cline`)
   - **Continue CLI** (`cn`)
   - **Pi CLI** (`pi`)
 - **Container Engine & Docker Tools**:
@@ -80,7 +81,7 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
 | `--mask-env` / `--no-mask-env` | `ACLI_MASK_ENV` | Mask `.env*` files as 0-byte empty files | `true` (`--mask-env`) | `true`, `false` |
 | `--tools-ro` / `--no-tools-ro` | `ACLI_TOOLS_RO` | Mount tool configuration root directories as read-only | `true` (`--tools-ro`) | `true`, `false` |
 | `--persistence` | `ACLI_PERSISTENCE` | Session state and persistence storage scoping | `per-project` | `per-project`, `global` |
-| `--tools` | `ACLI_TOOLS` | Comma-separated agent CLI tool profiles to mount | `copilot,vibe,antigravity,claude,codex` | Any combination of `copilot`, `vibe`, `antigravity`, `claude`, `codex` |
+| `--tools` | `ACLI_TOOLS` | Comma-separated agent CLI tool profiles to mount | `copilot,vibe,antigravity,claude,codex,cline,pi` | Any combination of `copilot`, `vibe`, `antigravity`, `claude`, `codex`, `cline`, `pi` |
 | `--memory` | `ACLI_MEMORY` | Container memory limit | `16G` | E.g., `4G`, `8G`, `16G`, `32G` |
 | `--container-opts` | `ACLI_CONTAINER_OPTS` | Additional raw options forwarded to `podman run` | *(empty)* | Any valid `podman run` options string (e.g. `-v /dev/fuse:/dev/fuse`) |
 
@@ -120,8 +121,17 @@ The `--gitignore-mode` option controls how files and directories matched by `.gi
 
 - **Running with specific tools & reduced memory:**
   ```bash
-  uv run acli . --tools vibe,antigravity,claude,codex --memory 8G
+  uv run acli . --tools vibe,antigravity,claude,codex,cline,pi --memory 8G
   ```
+
+- **Connecting Pi CLI to a Remote llama.cpp Server:**
+  `pi` connects natively to a remote `llama.cpp` instance (`llama-server`) via URL and forwards authentication and endpoints into the container:
+  ```bash
+  export LLAMA_BASE_URL="http://192.168.1.50:8080"
+  export LLAMA_API_KEY="my-secret-key"
+  uv run acli . --tools pi
+  ```
+  `acli` automatically forwards `LLAMA_BASE_URL`, `LLAMA_SERVER_URL`, `LLAMA_API_KEY`, and `HF_TOKEN` into the container and persists Pi's configuration (`~/.pi` containing `agent/auth.json`, `agent/models.json`, `agent/settings.json`, and sessions) either per-project under `~/.acli/projects/<slug>/pi/config` or globally under `~/.pi`.
 
 - **Passing extra Podman runtime options:**
   ```bash

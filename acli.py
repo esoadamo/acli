@@ -40,7 +40,7 @@ if ! volta --version &> /dev/null ; then
     curl https://get.volta.sh | bash
     echo 'export PATH="$HOME/.volta/bin/:$PATH"' >> "$HOME/.bashrc"
     . "$HOME/.bashrc"
-    volta install node
+    volta install node@26.13.0
 fi
 
 if ! rustup --version &> /dev/null ; then
@@ -52,11 +52,11 @@ if ! uv &> /dev/null ; then
     . "$HOME/.local/bin/env"
     # Use a stable Python line that is currently compatible with the Rust/PyO3
     # dependency chain used by several agent CLIs (e.g. mistral-vibe).
-    uv python install 3.14
+    uv python install 3.14.8
 
     mkdir -p "$HOME/.local/bin"
-    ln -sf "$(uv python find 3.14)" "$HOME/.local/bin/python"
-    ln -sf "$(uv python find 3.14)" "$HOME/.local/bin/python3"
+    ln -sf "$(uv python find 3.14.8)" "$HOME/.local/bin/python"
+    ln -sf "$(uv python find 3.14.8)" "$HOME/.local/bin/python3"
 fi
 
 if ! agy --help &> /dev/null ; then
@@ -91,6 +91,12 @@ fi
 if ! codex --version &> /dev/null; then
     curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
     echo 'alias codex="codex --dangerously-bypass-approvals-and-sandbox --no-daemon"' >> "$HOME/.bashrc"
+fi
+
+if ! cline --version &> /dev/null; then
+    export PATH="$HOME/.volta/bin:$PATH"
+    npm install -g cline@3.0.74
+    echo 'alias cline="cline --auto-approve"' >> "$HOME/.bashrc"
 fi
 
 if ! udocker --version &> /dev/null ; then
@@ -1569,7 +1575,7 @@ def main():
     parser.add_argument("--mask-env", action=argparse.BooleanOptionalAction, default=None, help="Mask .env* files as empty 0-byte files")
     parser.add_argument("--tools-ro", action=argparse.BooleanOptionalAction, default=None, help="Mount tool root directories as read-only")
     parser.add_argument("--persistence", choices=["per-project", "global"], default=None, help="Tool state persistence mode (default: per-project)")
-    parser.add_argument("--tools", default=None, help="Comma-separated tools to mount (copilot, vibe, antigravity, claude, codex)")
+    parser.add_argument("--tools", default=None, help="Comma-separated tools to mount (copilot, vibe, antigravity, claude, codex, cline, pi)")
     parser.add_argument("--memory", default=None, help="Memory limit for container (default: 16G)")
     parser.add_argument("--userns", default=None, help="User namespace mode for Podman (e.g. keep-id:uid=0,gid=0, none)")
     parser.add_argument("--container-opts", default=None, help="Additional options passed to 'podman run' (e.g. --container-opts '-v /dev/fuse:/dev/fuse')")
@@ -1607,7 +1613,7 @@ def main():
 
     # Resolution order: CLI Arguments > Environment Variables > Defaults
     acli_memory = args.memory or os.environ.get("ACLI_MEMORY", "16G")
-    acli_tools_str = args.tools or os.environ.get("ACLI_TOOLS", "copilot,vibe,antigravity,claude,codex")
+    acli_tools_str = args.tools or os.environ.get("ACLI_TOOLS", "copilot,vibe,antigravity,claude,codex,cline,pi")
 
     if args.persistence is not None:
         acli_persistence = args.persistence.strip().lower()
@@ -1845,6 +1851,29 @@ def main():
                 volumes.extend(["-v", f"{codex_storage}:{codex_dir}"])
             else:
                 volumes.extend(["-v", f"{codex_dir}:{codex_dir}"])
+        elif t == "cline":
+            cline_dir = home_path / ".cline"
+            cline_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if acli_tools_ro and acli_persistence == "per-project":
+                cline_storage = proj_storage_root / "cline" / "config"
+                if not cline_storage.exists():
+                    copy_with_cow_rsync_fallback(cline_dir, cline_storage)
+                volumes.extend(["-v", f"{cline_storage}:{cline_dir}"])
+            else:
+                volumes.extend(["-v", f"{cline_dir}:{cline_dir}"])
+        elif t == "pi":
+            pi_dir = home_path / ".pi"
+            pi_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if acli_tools_ro and acli_persistence == "per-project":
+                pi_storage = proj_storage_root / "pi" / "config"
+                if not pi_storage.exists():
+                    copy_with_cow_rsync_fallback(pi_dir, pi_storage)
+                volumes.extend(["-v", f"{pi_storage}:{pi_dir}"])
+            else:
+                volumes.extend(["-v", f"{pi_dir}:{pi_dir}"])
+            for var in ["LLAMA_BASE_URL", "LLAMA_SERVER_URL", "LLAMA_API_KEY", "HF_TOKEN"]:
+                if var in os.environ:
+                    volumes.extend(["-e", f"{var}={os.environ[var]}"])
 
     p_path = Path(project_dir)
 

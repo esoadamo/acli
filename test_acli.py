@@ -399,6 +399,129 @@ class TestMainFunction(unittest.TestCase):
         self.assertEqual(codex_dir.stat().st_mode & 0o777, 0o700)
         self.assertIn(f"{codex_dir}:{codex_dir}", mock_run.call_args.args[0])
 
+    @patch("acli.subprocess.run")
+    def test_cline_credentials_survive_relaunch(self, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest test\n",
+            returncode=0,
+        )
+        fake_home = self.p_path / "home"
+        cline_dir = fake_home / ".cline"
+        cline_data = cline_dir / "data"
+        cline_data.mkdir(parents=True)
+        (cline_data / "secrets.json").write_text('{"token": "host-credential"}')
+        (cline_data / "globalState.json").write_text('{"provider": "anthropic"}')
+        slug = str(self.p_path.resolve()).replace("/", "_").lstrip("_")
+        storage = fake_home / ".acli" / "projects" / slug / "cline" / "config"
+
+        def seed(src, dst):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--tools", "cline",
+                         "--persistence", "per-project", "--tools-ro"]
+        ), patch("sys.exit"), patch(
+            "acli.copy_with_cow_rsync_fallback", side_effect=seed
+        ) as copy:
+            main()
+            self.assertEqual((storage / "data" / "secrets.json").read_text(),
+                             '{"token": "host-credential"}')
+            (storage / "data" / "secrets.json").write_text(
+                '{"token": "refreshed-container-credential"}'
+            )
+            main()
+            self.assertEqual((storage / "data" / "secrets.json").read_text(),
+                             '{"token": "refreshed-container-credential"}')
+            copy.assert_called_once_with(cline_dir, storage)
+            run_cmd = mock_run.call_args.args[0]
+            self.assertIn(f"{storage}:{cline_dir}", run_cmd)
+
+    @patch("acli.subprocess.run")
+    def test_cline_mount_without_existing_host_configuration(self, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest test\n",
+            returncode=0,
+        )
+        fake_home = self.p_path / "home"
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--tools", "cline",
+                         "--persistence", "global"]
+        ), patch("sys.exit"):
+            main()
+        cline_dir = fake_home / ".cline"
+        self.assertTrue(cline_dir.is_dir())
+        self.assertEqual(cline_dir.stat().st_mode & 0o777, 0o700)
+        self.assertIn(f"{cline_dir}:{cline_dir}", mock_run.call_args.args[0])
+
+    @patch("acli.subprocess.run")
+    def test_pi_credentials_survive_relaunch(self, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest test\n",
+            returncode=0,
+        )
+        fake_home = self.p_path / "home"
+        pi_dir = fake_home / ".pi"
+        pi_agent = pi_dir / "agent"
+        pi_agent.mkdir(parents=True)
+        (pi_agent / "auth.json").write_text('{"token": "host-credential"}')
+        (pi_agent / "models.json").write_text('{"providers": ["llama.cpp"]}')
+        (pi_agent / "settings.json").write_text('{"defaultProvider": "llama.cpp"}')
+        slug = str(self.p_path.resolve()).replace("/", "_").lstrip("_")
+        storage = fake_home / ".acli" / "projects" / slug / "pi" / "config"
+
+        def seed(src, dst):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+
+        env_vars = {
+            "LLAMA_BASE_URL": "http://llama.remote.server:8080",
+            "LLAMA_SERVER_URL": "http://llama.remote.server:8080/v1",
+            "LLAMA_API_KEY": "secret-key",
+            "HF_TOKEN": "hf_test_token",
+        }
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--tools", "pi",
+                         "--persistence", "per-project", "--tools-ro"]
+        ), patch.dict(os.environ, env_vars), patch("sys.exit"), patch(
+            "acli.copy_with_cow_rsync_fallback", side_effect=seed
+        ) as copy:
+            main()
+            self.assertEqual((storage / "agent" / "auth.json").read_text(),
+                             '{"token": "host-credential"}')
+            (storage / "agent" / "auth.json").write_text(
+                '{"token": "refreshed-container-credential"}'
+            )
+            main()
+            self.assertEqual((storage / "agent" / "auth.json").read_text(),
+                             '{"token": "refreshed-container-credential"}')
+            copy.assert_called_once_with(pi_dir, storage)
+            run_cmd = mock_run.call_args.args[0]
+            self.assertIn(f"{storage}:{pi_dir}", run_cmd)
+            self.assertIn("-e", run_cmd)
+            self.assertIn("LLAMA_BASE_URL=http://llama.remote.server:8080", run_cmd)
+            self.assertIn("LLAMA_SERVER_URL=http://llama.remote.server:8080/v1", run_cmd)
+            self.assertIn("LLAMA_API_KEY=secret-key", run_cmd)
+            self.assertIn("HF_TOKEN=hf_test_token", run_cmd)
+
+    @patch("acli.subprocess.run")
+    def test_pi_mount_without_existing_host_configuration(self, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest test\n",
+            returncode=0,
+        )
+        fake_home = self.p_path / "home"
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--tools", "pi",
+                         "--persistence", "global"]
+        ), patch("sys.exit"):
+            main()
+        pi_dir = fake_home / ".pi"
+        self.assertTrue(pi_dir.is_dir())
+        self.assertEqual(pi_dir.stat().st_mode & 0o777, 0o700)
+        self.assertIn(f"{pi_dir}:{pi_dir}", mock_run.call_args.args[0])
+
     def test_main_nonexistent_project_dir(self):
         non_existent = str(self.p_path / "no_dir")
         with patch("sys.argv", ["acli", non_existent]):
@@ -495,6 +618,18 @@ class TestMainFunction(unittest.TestCase):
         (codex_dir / "auth.json").write_text('{"token": "test"}')
         (codex_dir / "history.jsonl").write_text('{"session": "test"}\n')
 
+        cline_dir = fake_home / ".cline"
+        cline_dir.mkdir(parents=True)
+        (cline_dir / "data").mkdir(parents=True)
+        (cline_dir / "data" / "secrets.json").write_text('{"token": "test"}')
+        (cline_dir / "data" / "globalState.json").write_text('{"provider": "anthropic"}')
+
+        pi_dir = fake_home / ".pi"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / "agent").mkdir(parents=True)
+        (pi_dir / "agent" / "auth.json").write_text('{"token": "test"}')
+        (pi_dir / "agent" / "models.json").write_text('{"providers": ["llama.cpp"]}')
+
         (self.p_path / ".gitignore").write_text("ignored.txt\n")
         (self.p_path / "ignored.txt").touch()
 
@@ -563,6 +698,18 @@ class TestMainFunction(unittest.TestCase):
         codex_proj_config = codex_proj_storage / "config"
         codex_proj_config.mkdir(parents=True, exist_ok=True)
         (codex_proj_config / "config.toml").write_text('model = "o3"\n')
+
+        cline_proj_storage = fake_home / ".acli" / "projects" / project_slug / "cline"
+        cline_proj_config = cline_proj_storage / "config"
+        cline_proj_config.mkdir(parents=True, exist_ok=True)
+        (cline_proj_config / "data").mkdir(parents=True, exist_ok=True)
+        (cline_proj_config / "data" / "secrets.json").write_text('{"token": "test"}')
+
+        pi_proj_storage = fake_home / ".acli" / "projects" / project_slug / "pi"
+        pi_proj_config = pi_proj_storage / "config"
+        pi_proj_config.mkdir(parents=True, exist_ok=True)
+        (pi_proj_config / "agent").mkdir(parents=True, exist_ok=True)
+        (pi_proj_config / "agent" / "auth.json").write_text('{"token": "test"}')
 
         # Test case 1: git-mode=ro, git-hooks-mode=tmpfs, persistence=per-project, tools-ro=true
         with patch("pathlib.Path.home", return_value=fake_home):
@@ -638,9 +785,19 @@ class TestMainFunction(unittest.TestCase):
         codex_dir.mkdir(parents=True)
         (codex_dir / "config.toml").write_text('model = "o3"\n')
 
+        cline_dir = fake_home / ".cline"
+        cline_dir.mkdir(parents=True)
+        (cline_dir / "data").mkdir(parents=True)
+        (cline_dir / "data" / "globalState.json").write_text("{}")
+
+        pi_dir = fake_home / ".pi"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / "agent").mkdir(parents=True)
+        (pi_dir / "agent" / "auth.json").write_text('{"token": "test"}')
+
         env_override = {
             "ACLI_MEMORY": "32G",
-            "ACLI_TOOLS": "copilot,vibe,antigravity,claude,codex",
+            "ACLI_TOOLS": "copilot,vibe,antigravity,claude,codex,cline,pi",
             "ACLI_PERSISTENCE": "invalid_persistence_value",
             "ACLI_TOOLS_RO": "1",
             "ACLI_GIT_MODE": "",
