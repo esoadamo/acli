@@ -984,6 +984,171 @@ class TestMainFunction(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
 
     @patch("acli.subprocess.run")
+    def test_gitignore_mode_tmpfs_file_and_directory(self, mock_run):
+        def subprocess_run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest 12345 2 hours ago 1GB\n", returncode=0)
+            elif "git" in cmd and "ls-files" in cmd:
+                return MagicMock(stdout="ignored_file.txt\nignored_dir/\n", returncode=0)
+            elif "cp" in cmd or "rsync" in cmd:
+                return MagicMock(returncode=1)
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = subprocess_run_side_effect
+
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        (self.p_path / ".gitignore").write_text("ignored_file.txt\nignored_dir/\n")
+        ignored_file = self.p_path / "ignored_file.txt"
+        ignored_file.write_text("secret file content")
+        ignored_dir = self.p_path / "ignored_dir"
+        ignored_dir.mkdir()
+        (ignored_dir / "child.txt").write_text("child content")
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--gitignore-mode", "tmpfs"]
+        ), patch("sys.exit"):
+            main()
+
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("--tmpfs", cmd)
+        self.assertIn(str(ignored_dir), cmd)
+        self.assertIn(f"/dev/null:{ignored_file}", cmd)
+
+    @patch("acli.subprocess.run")
+    def test_gitignore_mode_default_is_tmpfs(self, mock_run):
+        def subprocess_run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest 12345 2 hours ago 1GB\n", returncode=0)
+            elif "git" in cmd and "ls-files" in cmd:
+                return MagicMock(stdout="ignored_file.txt\nignored_dir/\n", returncode=0)
+            elif "cp" in cmd or "rsync" in cmd:
+                return MagicMock(returncode=1)
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = subprocess_run_side_effect
+
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        (self.p_path / ".gitignore").write_text("ignored_file.txt\nignored_dir/\n")
+        ignored_file = self.p_path / "ignored_file.txt"
+        ignored_file.touch()
+        ignored_dir = self.p_path / "ignored_dir"
+        ignored_dir.mkdir()
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path)]
+        ), patch("sys.exit"):
+            main()
+
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("--tmpfs", cmd)
+        self.assertIn(str(ignored_dir), cmd)
+        self.assertIn(f"/dev/null:{ignored_file}", cmd)
+
+    @patch("acli.subprocess.run")
+    def test_gitignore_mode_mask(self, mock_run):
+        def subprocess_run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest 12345 2 hours ago 1GB\n", returncode=0)
+            elif "git" in cmd and "ls-files" in cmd:
+                return MagicMock(stdout="ignored_file.txt\nignored_dir/\n", returncode=0)
+            elif "cp" in cmd or "rsync" in cmd:
+                return MagicMock(returncode=1)
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = subprocess_run_side_effect
+
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        (self.p_path / ".gitignore").write_text("ignored_file.txt\nignored_dir/\n")
+        ignored_file = self.p_path / "ignored_file.txt"
+        ignored_file.write_text("file content")
+        ignored_dir = self.p_path / "ignored_dir"
+        ignored_dir.mkdir()
+        (ignored_dir / "child.txt").write_text("child content")
+
+        slug = str(self.p_path.resolve()).replace("/", "_").lstrip("_")
+        storage_masked = fake_home / ".acli" / "projects" / slug / "gitignore_masked"
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--gitignore-mode", "mask"]
+        ), patch("sys.exit"):
+            main()
+
+        cmd = mock_run.call_args.args[0]
+        self.assertIn(f"{storage_masked / 'ignored_file.txt'}:{ignored_file}", cmd)
+        self.assertIn(f"{storage_masked / 'ignored_dir'}:{ignored_dir}", cmd)
+        self.assertTrue((storage_masked / "ignored_file.txt").exists())
+        self.assertTrue((storage_masked / "ignored_dir" / "child.txt").exists())
+
+    @patch("acli.subprocess.run")
+    def test_gitignore_mode_ro(self, mock_run):
+        def subprocess_run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest 12345 2 hours ago 1GB\n", returncode=0)
+            elif "git" in cmd and "ls-files" in cmd:
+                return MagicMock(stdout="ignored_file.txt\nignored_dir/\n", returncode=0)
+            elif "cp" in cmd or "rsync" in cmd:
+                return MagicMock(returncode=1)
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = subprocess_run_side_effect
+
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        (self.p_path / ".gitignore").write_text("ignored_file.txt\nignored_dir/\n")
+        ignored_file = self.p_path / "ignored_file.txt"
+        ignored_file.touch()
+        ignored_dir = self.p_path / "ignored_dir"
+        ignored_dir.mkdir()
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--gitignore-mode", "ro"]
+        ), patch("sys.exit"):
+            main()
+
+        cmd = mock_run.call_args.args[0]
+        self.assertIn(f"{ignored_file}:{ignored_file}:ro", cmd)
+        self.assertIn(f"{ignored_dir}:{ignored_dir}:ro", cmd)
+
+    @patch("acli.subprocess.run")
+    def test_gitignore_mode_rw(self, mock_run):
+        def subprocess_run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="REPOSITORY TAG IMAGE ID CREATED SIZE\nagcli-base latest 12345 2 hours ago 1GB\n", returncode=0)
+            elif "git" in cmd and "ls-files" in cmd:
+                return MagicMock(stdout="ignored_file.txt\nignored_dir/\n", returncode=0)
+            elif "cp" in cmd or "rsync" in cmd:
+                return MagicMock(returncode=1)
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = subprocess_run_side_effect
+
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        (self.p_path / ".gitignore").write_text("ignored_file.txt\nignored_dir/\n")
+        ignored_file = self.p_path / "ignored_file.txt"
+        ignored_file.touch()
+        ignored_dir = self.p_path / "ignored_dir"
+        ignored_dir.mkdir()
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "sys.argv", ["acli", str(self.p_path), "--gitignore-mode", "rw"]
+        ), patch("sys.exit"):
+            main()
+
+        cmd = mock_run.call_args.args[0]
+        self.assertNotIn(f"/dev/null:{ignored_file}", cmd)
+        self.assertNotIn(f"{ignored_file}:{ignored_file}:ro", cmd)
+        self.assertNotIn(str(ignored_dir), cmd)
+
+    @patch("acli.subprocess.run")
     def test_check_userns_supported(self, mock_run):
         # Stop global userns patcher to test the real implementation
         self.userns_patcher.stop()

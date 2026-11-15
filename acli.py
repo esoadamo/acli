@@ -1570,7 +1570,7 @@ def main():
     parser.add_argument("project_dir", help="Path to project directory")
     parser.add_argument("--git-mode", choices=["ro", "tmpfs", "rw"], default=None, help="Git protection mode (default: ro)")
     parser.add_argument("--git-hooks-mode", choices=["ro", "tmpfs", "rw"], default=None, help="Git hooks protection mode (default: tmpfs if git-mode is rw, otherwise ro)")
-    parser.add_argument("--gitignore-mode", choices=["mask", "ro", "rw"], default=None, help="Gitignore protection mode (default: mask)")
+    parser.add_argument("--gitignore-mode", choices=["tmpfs", "mask", "ro", "rw"], default=None, help="Gitignore protection mode (default: tmpfs)")
     parser.add_argument("--workspace-protection", action=argparse.BooleanOptionalAction, default=None, help="Protect IDE run configs and .envrc as read-only")
     parser.add_argument("--mask-env", action=argparse.BooleanOptionalAction, default=None, help="Mask .env* files as empty 0-byte files")
     parser.add_argument("--tools-ro", action=argparse.BooleanOptionalAction, default=None, help="Mount tool root directories as read-only")
@@ -1650,9 +1650,9 @@ def main():
     if args.gitignore_mode is not None:
         gitignore_mode = args.gitignore_mode.strip().lower()
     else:
-        gitignore_mode = os.environ.get("ACLI_GITIGNORE_MODE", "mask").strip().lower()
-        if gitignore_mode not in ("mask", "ro", "rw"):
-            gitignore_mode = "mask"
+        gitignore_mode = os.environ.get("ACLI_GITIGNORE_MODE", "tmpfs").strip().lower()
+        if gitignore_mode not in ("tmpfs", "mask", "ro", "rw"):
+            gitignore_mode = "tmpfs"
 
     if args.workspace_protection is not None:
         workspace_protection = args.workspace_protection
@@ -1973,7 +1973,15 @@ def main():
 
     # Gitignore protection logic based on gitignore_mode
     gitignore_mounts = []
-    if gitignore_mode == "mask":
+    if gitignore_mode == "tmpfs":
+        ignored_paths = get_ignored_paths(p_path)
+        for rel_path in ignored_paths:
+            abs_host_path = p_path / rel_path
+            if abs_host_path.is_dir():
+                gitignore_mounts.extend(["--tmpfs", str(abs_host_path)])
+            else:
+                gitignore_mounts.extend(["-v", f"/dev/null:{abs_host_path}"])
+    elif gitignore_mode == "mask":
         masked_root = proj_storage_root / "gitignore_masked"
         ignored_paths = get_ignored_paths(p_path)
         for rel_path in ignored_paths:
@@ -2024,9 +2032,9 @@ def main():
     filtered_volumes = filter_mounts(volumes, mounted_destinations)
     filtered_project_mount = filter_mounts(["-v", f"{project_dir}:{project_dir}"], mounted_destinations)
     filtered_git_mounts = filter_mounts(git_mounts, mounted_destinations)
-    filtered_env_mask_mounts = filter_mounts(env_mask_mounts, mounted_destinations)
     filtered_gitignore_mounts = filter_mounts(gitignore_mounts, mounted_destinations)
     filtered_workspace_ro_mounts = filter_mounts(workspace_ro_mounts, mounted_destinations)
+    filtered_env_mask_mounts = filter_mounts(env_mask_mounts, mounted_destinations)
 
     cmd = (
         ["podman", "run", "-it", "--rm", "--name", container_name]

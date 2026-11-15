@@ -8,7 +8,7 @@
 
 - **Container Isolation**: Executes agent CLIs inside an isolated Podman container dynamically named `acli-<encoded_project_path>-<4_random_hex_bytes>` (built from `agcli-base`).
 - **Git & Hook Protection**: Prevents AI agents from tampering with `.git` history or installing malicious git hooks.
-- **Gitignore Protection**: Copies gitignored files/directories (build artifacts, caches, `.venv`) into per-project storage and mounts them in place of the originals, preventing agents from modifying host-side generated files.
+- **Gitignore Protection**: Masks gitignored files/directories (build artifacts, caches, `.venv`) inside the container (mounts `/dev/null` over files and empty tmpfs over directories), preventing agents from seeing or tampering with host-side ignored contents.
 - **Workspace Protection**: Mounts IDE configurations (`.vscode`, `.idea`) and `.envrc` as read-only.
 - **Secret Masking**: Automatically masks `.env*` files as 0-byte empty files inside the container (except `.env.acli`).
 - **Read-Only Tool Base**: Keeps global CLI configurations read-only while isolating session state per project.
@@ -76,7 +76,7 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
 | `project_dir` | N/A | Path to the target project directory to mount | *(Required)* | Any valid directory path |
 | `--git-mode` | `ACLI_GIT_MODE` / `ACLI_GIT_PROTECTION` | Git repository protection mode | `ro` | `ro`, `tmpfs`, `rw` |
 | `--git-hooks-mode` | `ACLI_GIT_HOOKS_MODE` | Protection mode for `.git/hooks` | `ro` (or `tmpfs` if `git-mode=rw`) | `ro`, `tmpfs`, `rw` |
-| `--gitignore-mode` | `ACLI_GITIGNORE_MODE` | Protection mode for files/directories matched by `.gitignore` | `mask` | `mask`, `ro`, `rw` |
+| `--gitignore-mode` | `ACLI_GITIGNORE_MODE` | Protection mode for files/directories matched by `.gitignore` | `tmpfs` | `tmpfs`, `mask`, `ro`, `rw` |
 | `--workspace-protection` / `--no-workspace-protection` | `ACLI_WORKSPACE_PROTECTION` | Protect IDE run configs (`.vscode`, `.idea`) & `.envrc` as read-only | `true` (`--workspace-protection`) | `true`, `false` |
 | `--mask-env` / `--no-mask-env` | `ACLI_MASK_ENV` | Mask `.env*` files as 0-byte empty files | `true` (`--mask-env`) | `true`, `false` |
 | `--tools-ro` / `--no-tools-ro` | `ACLI_TOOLS_RO` | Mount tool configuration root directories as read-only | `true` (`--tools-ro`) | `true`, `false` |
@@ -91,7 +91,8 @@ The `--gitignore-mode` option controls how files and directories matched by `.gi
 
 | Mode | Behavior |
 | :--- | :--- |
-| `mask` *(default)* | Copies gitignored files/directories into per-project storage (`~/.acli/projects/<slug>/gitignore_masked/`) using Copy-On-Write (with rsync/cp fallback) and mounts them in place of the originals. The agent can freely modify these copies without affecting your host files. |
+| `tmpfs` *(default)* | Masks gitignored files/directories inside the container (mounts `/dev/null` over files and empty tmpfs over directories). The agent cannot see host-side ignored contents. |
+| `mask` | Copies gitignored files/directories into per-project storage (`~/.acli/projects/<slug>/gitignore_masked/`) using Copy-On-Write (with rsync/cp fallback) and mounts them in place of the originals. The agent can freely modify these copies without affecting your host files. |
 | `ro` | Mounts gitignored files/directories as **read-only** inside the container. The agent can see them but cannot modify them. |
 | `rw` | No protection — gitignored files are accessible read-write through the normal project directory mount. |
 
