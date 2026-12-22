@@ -1197,6 +1197,28 @@ class TestMainFunction(unittest.TestCase):
         self.assertIn(str(Path("/container/path4").resolve()), mounted)
 
     @patch("acli.subprocess.run")
+    def test_main_apt_capabilities(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        with patch("pathlib.Path.home", return_value=fake_home):
+            with patch("sys.argv", ["acli", str(self.p_path)]):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        run_cmd = next(
+            call_args[0][0]
+            for call_args in mock_run.call_args_list
+            if len(call_args[0][0]) >= 2 and call_args[0][0][0] == "podman" and call_args[0][0][1] == "run"
+        )
+        self.assertIn("--cap-drop=ALL", run_cmd)
+        self.assertIn("--security-opt=no-new-privileges", run_cmd)
+        for cap in ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"):
+            self.assertIn(f"--cap-add={cap}", run_cmd)
+
+    @patch("acli.subprocess.run")
     def test_main_entrypoint_block(self, mock_run):
         mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
         acli_path = Path("/home/adam/Projekty/Python/acli/acli.py")

@@ -2039,7 +2039,15 @@ def main():
     cmd = (
         ["podman", "run", "-it", "--rm", "--name", container_name]
         + userns_opts
-        + ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
+        + [
+            "--cap-drop=ALL",
+            "--cap-add=CHOWN",
+            "--cap-add=DAC_OVERRIDE",
+            "--cap-add=FOWNER",
+            "--cap-add=SETGID",
+            "--cap-add=SETUID",
+            "--security-opt=no-new-privileges",
+        ]
         + extra_container_opts
         + filtered_volumes
         + filtered_project_mount
