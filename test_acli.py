@@ -21,12 +21,15 @@ from acli import (
     TINYPROXY_PRESETS,
     HostProxyBridge,
     TinyproxyServer,
+    build_pi_models_json,
     build_tinyproxy_conf,
     compute_no_proxy,
     copy_with_cow_rsync_fallback,
     get_ignored_paths,
     has_conflicting_network_opt,
     main,
+    merge_tinyproxy_host_port,
+    parse_pi_llama_url,
     parse_proxy_url,
     parse_tinyproxy_spec,
 )
@@ -1548,6 +1551,128 @@ class TestMainFunction(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 1)
 
     @patch("acli.subprocess.run")
+    def test_main_pi_llama_url(self, mock_run):
+        captured_models = []
+        captured_tmp_dirs = []
+        captured_proxy_cfgs = []
+
+        def run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+            if len(cmd) >= 2 and cmd[0] == "podman" and cmd[1] == "run":
+                for idx, arg in enumerate(cmd):
+                    if arg == "-v" and idx + 1 < len(cmd):
+                        val = cmd[idx + 1]
+                        if val.endswith("/.pi/agent/models.json:ro"):
+                            host_file = Path(val.split(":", 1)[0])
+                            captured_tmp_dirs.append(host_file.parent)
+                            captured_models.append(json.loads(host_file.read_text(encoding="utf-8")))
+                        elif f":{CONTAINER_PROXY_CONFIG}:ro" in val:
+                            host_cfg = Path(val.split(":", 1)[0])
+                            captured_proxy_cfgs.append(
+                                json.loads(host_cfg.read_text(encoding="utf-8"))
+                            )
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = run_side_effect
+        fake_home = self.p_path / "fake_home"
+        pi_agent = fake_home / ".pi" / "agent"
+        pi_agent.mkdir(parents=True)
+        host_models = pi_agent / "models.json"
+        host_models.write_text('{"providers": {"host": true}}', encoding="utf-8")
+
+        # Case 1: CLI --pi-llama-url mounts read-only models.json and does NOT clobber host models.json
+        with patch("pathlib.Path.home", return_value=fake_home), patch.dict(
+            os.environ, {}, clear=False
+        ):
+            os.environ.pop("LLAMA_API_KEY", None)
+            with patch(
+                "sys.argv",
+                [
+                    "acli",
+                    str(self.p_path),
+                    "--tools",
+                    "pi",
+                    "--persistence",
+                    "global",
+                    "--pi-llama-url=http://machine.localhost:80/v1",
+                ],
+            ):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        self.assertEqual(len(captured_models), 1)
+        self.assertEqual(
+            captured_models[0],
+            {
+                "$schema": "https://pi.dev/schemas/models.schema.json",
+                "providers": {
+                    "ollama": {
+                        "baseUrl": "http://machine.localhost:80/v1",
+                        "api": "openai-completions",
+                        "apiKey": "ollama",
+                        "models": [{"id": "llama-model"}],
+                    }
+                },
+            },
+        )
+        # Host models.json must remain untouched and temp dir must be cleaned up
+        self.assertEqual(host_models.read_text(encoding="utf-8"), '{"providers": {"host": true}}')
+        self.assertFalse(captured_tmp_dirs[0].exists())
+
+        # Case 2: Combined with --tinyproxy "apt,github" automatically allows llama host:port & adjusts NO_PROXY
+        captured_models.clear()
+        captured_tmp_dirs.clear()
+        captured_proxy_cfgs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "acli.TinyproxyServer"
+        ) as mock_tp_cls, patch.dict(os.environ, {"LLAMA_API_KEY": "secret-tok"}):
+            tp_instance = MagicMock()
+            tp_instance.port = 18899
+            mock_tp_cls.return_value.__enter__.return_value = tp_instance
+            with patch(
+                "sys.argv",
+                [
+                    "acli",
+                    str(self.p_path),
+                    "--tinyproxy",
+                    "apt,github",
+                    "--pi-llama-url",
+                    "http://machine.localhost:8080/v1",
+                ],
+            ):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        tp_cfg = mock_tp_cls.call_args.args[0]
+        self.assertIn(r"^machine\.localhost$", tp_cfg.filter_patterns)
+        self.assertIn(8080, tp_cfg.connect_ports)
+        self.assertEqual(captured_proxy_cfgs[0]["no_proxy"], "127.0.0.1,::1")
+        self.assertEqual(captured_models[0]["providers"]["ollama"]["apiKey"], "secret-tok")
+        self.assertFalse(captured_tmp_dirs[0].exists())
+
+        # Case 3: ACLI_PI_LLAMA_URL env var works and invalid URL exits with code 2
+        captured_models.clear()
+        with patch("pathlib.Path.home", return_value=fake_home), patch.dict(
+            os.environ, {"ACLI_PI_LLAMA_URL": "https://llama.example.com/v1"}
+        ):
+            with patch("sys.argv", ["acli", str(self.p_path)]):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+        self.assertEqual(
+            captured_models[0]["providers"]["ollama"]["baseUrl"],
+            "https://llama.example.com/v1",
+        )
+
+        with patch("sys.argv", ["acli", str(self.p_path), "--pi-llama-url", "ftp://bad:21"]):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 2)
+
+    @patch("acli.subprocess.run")
     def test_main_entrypoint_block(self, mock_run):
         mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
         acli_path = Path("/home/adam/Projekty/Python/acli/acli.py")
@@ -2034,6 +2159,38 @@ class TestTinyproxySupport(unittest.TestCase):
             srv.start()
         self.assertIn("bad config", str(cm.exception))
         self.assertIsNone(srv.temp_dir)
+
+    def test_parse_pi_llama_url_and_build_models_json(self):
+        self.assertEqual(
+            parse_pi_llama_url("http://machine.localhost:80/v1"),
+            ("http://machine.localhost:80/v1", "machine.localhost", 80),
+        )
+        self.assertEqual(
+            parse_pi_llama_url("https://llama.example.com/v1"),
+            ("https://llama.example.com/v1", "llama.example.com", 443),
+        )
+        self.assertEqual(
+            parse_pi_llama_url("http://192.168.1.50:8080"),
+            ("http://192.168.1.50:8080", "192.168.1.50", 8080),
+        )
+
+        for bad in ("", "ftp://host:21", "http://", "http://host:0", "http://host:70000", "http://bad host:80"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_pi_llama_url(bad)
+
+        parsed_json = json.loads(build_pi_models_json("http://machine.localhost:80/v1"))
+        self.assertEqual(parsed_json["$schema"], "https://pi.dev/schemas/models.schema.json")
+        self.assertEqual(parsed_json["providers"]["ollama"]["baseUrl"], "http://machine.localhost:80/v1")
+        self.assertEqual(parsed_json["providers"]["ollama"]["api"], "openai-completions")
+        self.assertEqual(parsed_json["providers"]["ollama"]["apiKey"], "ollama")
+        self.assertEqual(parsed_json["providers"]["ollama"]["models"], [{"id": "llama-model"}])
+
+        # Merging host:port into unfiltered tinyproxy keeps it unfiltered
+        unfiltered = merge_tinyproxy_host_port(parse_tinyproxy_spec(""), "machine.localhost", 8080)
+        self.assertEqual(unfiltered.filter_patterns, ())
+        self.assertEqual(unfiltered.connect_ports, (443, 8080))
+        self.assertEqual(unfiltered.allowed_hosts, ("machine.localhost",))
 
 
 if __name__ == "__main__":

@@ -86,6 +86,7 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
 | `--memory` | `ACLI_MEMORY` | Container memory limit | `16G` | E.g., `4G`, `8G`, `16G`, `32G` |
 | `--proxy` | `ACLI_PROXY` | Force all container traffic through this proxy (`--network=none` + Unix socket bridge) and block all direct network access | *(disabled)* | `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://` URL or `host:port` (optional `user:pass@`) |
 | `--tinyproxy` | `ACLI_TINYPROXY` | Auto-launch `tinyproxy` on the host and force all container traffic through it with optional domain/source allowlisting | *(disabled)* | Bare `--tinyproxy` (unfiltered), or comma-separated presets (`apt`, `github`, `npm`, `pypi`, `cargo`, `go`, `docker`, `uv`, `rubygems`, `maven`, `nuget`, `anthropic`/`claude`, `openai`/`codex`, `mistral`/`vibe`, `google`, `copilot`, `huggingface`) and `domain[:port]` / `*.domain[:port]` / `ip[:port]` entries |
+| `--pi-llama-url` | `ACLI_PI_LLAMA_URL` | Mount a read-only in-container `~/.pi/agent/models.json` for `pi.dev` pointing its `ollama` provider (`openai-completions`, model `llama-model`) at this base URL | *(disabled)* | Any `http://` or `https://` base URL (e.g. `http://machine.localhost:80/v1`) |
 | `--container-opts` | `ACLI_CONTAINER_OPTS` | Additional raw options forwarded to `podman run` | *(empty)* | Any valid `podman run` options string (e.g. `-v /dev/fuse:/dev/fuse`) |
 
 ### Gitignore Modes
@@ -134,7 +135,11 @@ The `--gitignore-mode` option controls how files and directories matched by `.gi
   export LLAMA_BASE_URL="http://192.168.1.50:8080"
   export LLAMA_API_KEY="my-secret-key"
   uv run acli . --tools pi
+
+  # Or automatically configure in-container ~/.pi/agent/models.json (without modifying host files)
+  uv run acli . --tools pi --pi-llama-url="http://machine.localhost:80/v1"
   ```
+  When `--pi-llama-url` (or `ACLI_PI_LLAMA_URL`) is passed, `acli` mounts a temporary read-only `~/.pi/agent/models.json` inside the container with the `ollama` (`openai-completions`) provider set to that `baseUrl` (using `LLAMA_API_KEY` if set, otherwise `"ollama"`). When combined with `--tinyproxy`, its host and port are also automatically allowed in the proxy filter.
   `acli` automatically forwards `LLAMA_BASE_URL`, `LLAMA_SERVER_URL`, `LLAMA_API_KEY`, and `HF_TOKEN` into the container and persists Pi's configuration (`~/.pi` containing `agent/auth.json`, `agent/models.json`, `agent/settings.json`, and sessions) either per-project under `~/.acli/projects/<slug>/pi/config` or globally under `~/.pi`.
 
 - **Forcing All Container Traffic Through a Proxy (No Direct Network Access):**

@@ -1908,6 +1908,73 @@ def compute_no_proxy(allowed_hosts: tuple[str, ...]) -> str:
     return ",".join(entries)
 
 
+def parse_pi_llama_url(raw_url: str) -> tuple[str, str, int]:
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("Pi llama URL cannot be empty")
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"Pi llama URL must not contain whitespace: {raw_url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Unsupported scheme in --pi-llama-url {raw_url!r} (expected http:// or https://)"
+        )
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Missing host in --pi-llama-url: {raw_url!r}")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"Invalid port in --pi-llama-url {raw_url!r}: {e}") from e
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535 in --pi-llama-url: {port}")
+    return url, host, port
+
+
+def build_pi_models_json(llama_url: str, api_key: str = "ollama") -> str:
+    payload = {
+        "$schema": "https://pi.dev/schemas/models.schema.json",
+        "providers": {
+            "ollama": {
+                "baseUrl": llama_url,
+                "api": "openai-completions",
+                "apiKey": api_key,
+                "models": [
+                    {"id": "llama-model"},
+                ],
+            }
+        },
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def merge_tinyproxy_host_port(config: TinyproxyConfig, host: str, port: int) -> TinyproxyConfig:
+    connect_ports = tuple(sorted(set(config.connect_ports) | {port}))
+    allowed_hosts = (
+        config.allowed_hosts
+        if host in config.allowed_hosts
+        else config.allowed_hosts + (host,)
+    )
+    if not config.filter_patterns:
+        return TinyproxyConfig(
+            filter_patterns=(),
+            connect_ports=connect_ports,
+            allowed_hosts=allowed_hosts,
+        )
+    patterns = list(config.filter_patterns)
+    for pat in _domain_to_bre_patterns(host):
+        if pat not in patterns:
+            patterns.append(pat)
+    return TinyproxyConfig(
+        filter_patterns=tuple(patterns),
+        connect_ports=connect_ports,
+        allowed_hosts=allowed_hosts,
+    )
+
+
 def find_tinyproxy_binary() -> str | None:
     binary = shutil.which("tinyproxy")
     if binary:
@@ -2596,6 +2663,11 @@ def main():
         default=None,
         help="Automatically launch tinyproxy and force all container traffic through it; optionally pass a comma-separated allowlist of package sources and domain[:port] entries (e.g. 'apt,github,npm,pypi,cargo,machine.localhost:80')",
     )
+    parser.add_argument(
+        "--pi-llama-url",
+        default=None,
+        help="Configure in-container ~/.pi/agent/models.json for pi.dev pointing to this OpenAI-compatible llama/ollama base URL",
+    )
     parser.add_argument("--container-opts", default=None, help="Additional options passed to 'podman run' (e.g. --container-opts '-v /dev/fuse:/dev/fuse')")
     parser.add_argument("--rebuild", action="store_true", help="Force rebuild the agcli-base image")
 
@@ -2755,6 +2827,25 @@ def main():
                 file=sys.stderr,
             )
             sys.exit(2)
+
+    if args.pi_llama_url is not None:
+        pi_llama_url_raw = args.pi_llama_url.strip()
+    else:
+        pi_llama_url_raw = os.environ.get("ACLI_PI_LLAMA_URL", "").strip()
+
+    pi_llama_parsed: tuple[str, str, int] | None = None
+    if pi_llama_url_raw:
+        try:
+            pi_llama_parsed = parse_pi_llama_url(pi_llama_url_raw)
+        except ValueError as e:
+            print(f"E: invalid --pi-llama-url/ACLI_PI_LLAMA_URL value: {e}", file=sys.stderr)
+            sys.exit(2)
+
+    if tinyproxy_config is not None and pi_llama_parsed is not None:
+        _, pi_llama_host, pi_llama_port = pi_llama_parsed
+        tinyproxy_config = merge_tinyproxy_host_port(
+            tinyproxy_config, pi_llama_host, pi_llama_port
+        )
 
     volumes = []
     home_path = Path.home()
@@ -2942,8 +3033,12 @@ def main():
                 pi_storage = proj_storage_root / "pi" / "config"
                 if not pi_storage.exists():
                     copy_with_cow_rsync_fallback(pi_dir, pi_storage)
+                if pi_llama_parsed is not None:
+                    (pi_storage / "agent").mkdir(parents=True, exist_ok=True)
                 volumes.extend(["-v", f"{pi_storage}:{pi_dir}"])
             else:
+                if pi_llama_parsed is not None:
+                    (pi_dir / "agent").mkdir(parents=True, exist_ok=True)
                 volumes.extend(["-v", f"{pi_dir}:{pi_dir}"])
             for var in ["LLAMA_BASE_URL", "LLAMA_SERVER_URL", "LLAMA_API_KEY", "HF_TOKEN"]:
                 if var in os.environ:
@@ -3105,9 +3200,25 @@ def main():
     with contextlib.ExitStack() as stack:
         proxy_net_opts = []
         proxy_mounts = []
+        pi_models_mounts = []
         container_cmd = ["bash"]
 
-        no_proxy_value = DEFAULT_NO_PROXY
+        if pi_llama_parsed is not None:
+            pi_llama_url, _, _ = pi_llama_parsed
+            pi_tmp_dir = Path(tempfile.mkdtemp(prefix="acli-pi-"))
+            os.chmod(pi_tmp_dir, 0o700)
+            stack.callback(shutil.rmtree, pi_tmp_dir, True)
+            pi_models_file = pi_tmp_dir / "models.json"
+            pi_api_key = os.environ.get("LLAMA_API_KEY") or "ollama"
+            pi_models_file.write_text(
+                build_pi_models_json(pi_llama_url, api_key=pi_api_key),
+                encoding="utf-8",
+            )
+            os.chmod(pi_models_file, 0o644)
+            pi_models_dest = home_path / ".pi" / "agent" / "models.json"
+            pi_models_mounts = ["-v", f"{pi_models_file}:{pi_models_dest}:ro"]
+
+        no_proxy_hosts: tuple[str, ...] = ()
         if tinyproxy_config is not None:
             try:
                 tinyproxy_server = stack.enter_context(TinyproxyServer(tinyproxy_config))
@@ -3115,7 +3226,11 @@ def main():
                 print(f"E: failed to start tinyproxy: {e}", file=sys.stderr)
                 sys.exit(1)
             proxy_config = parse_proxy_url(f"http://127.0.0.1:{tinyproxy_server.port}")
-            no_proxy_value = compute_no_proxy(tinyproxy_config.allowed_hosts)
+            no_proxy_hosts = tinyproxy_config.allowed_hosts
+        elif pi_llama_parsed is not None:
+            no_proxy_hosts = (pi_llama_parsed[1],)
+
+        no_proxy_value = compute_no_proxy(no_proxy_hosts) if no_proxy_hosts else DEFAULT_NO_PROXY
 
         if proxy_config is not None:
             bridge = stack.enter_context(HostProxyBridge(proxy_config, no_proxy=no_proxy_value))
@@ -3132,6 +3247,7 @@ def main():
         mounted_destinations = set()
         filtered_proxy_mounts = filter_mounts(proxy_mounts, mounted_destinations)
         filtered_volumes = filter_mounts(volumes, mounted_destinations)
+        filtered_pi_models_mounts = filter_mounts(pi_models_mounts, mounted_destinations)
         filtered_project_mount = filter_mounts(["-v", f"{project_dir}:{project_dir}"], mounted_destinations)
         filtered_git_mounts = filter_mounts(git_mounts, mounted_destinations)
         filtered_gitignore_mounts = filter_mounts(gitignore_mounts, mounted_destinations)
@@ -3154,6 +3270,7 @@ def main():
             + extra_container_opts
             + filtered_proxy_mounts
             + filtered_volumes
+            + filtered_pi_models_mounts
             + filtered_project_mount
             + filtered_git_mounts
             + filtered_gitignore_mounts
