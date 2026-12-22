@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import fnmatch
+import ipaddress
+import json
 import os
 import re
 import secrets
+import selectors
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 CONTAINER_SETUP = r"""set -xEeuo pipefail
@@ -1360,6 +1370,1006 @@ rm -rv /tmp/*
 """
 
 
+CONTAINER_PROXY_FORWARDER = r"""#!/usr/bin/env python3
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+
+CONFIG_PATH = "/run/acli-proxy/config.json"
+
+
+def _pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _handle_client(client_sock, socket_path):
+    upstream = None
+    try:
+        try:
+            client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(socket_path)
+        t = threading.Thread(target=_pipe, args=(upstream, client_sock), daemon=True)
+        t.start()
+        _pipe(client_sock, upstream)
+        t.join()
+    except OSError:
+        pass
+    finally:
+        try:
+            client_sock.close()
+        except OSError:
+            pass
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+
+
+def _serve(server_sock, socket_path):
+    while True:
+        try:
+            client_sock, _ = server_sock.accept()
+        except OSError:
+            break
+        threading.Thread(
+            target=_handle_client,
+            args=(client_sock, socket_path),
+            daemon=True,
+        ).start()
+
+
+def main():
+    config_path = sys.argv[1] if len(sys.argv) > 1 else CONFIG_PATH
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    socket_path = cfg["socket"]
+    scheme = cfg["scheme"]
+    proxy_host = cfg.get("host", "127.0.0.1")
+    userinfo = cfg.get("userinfo", "")
+    no_proxy = cfg.get("no_proxy", "localhost,127.0.0.1,::1")
+    exec_cmd = cfg.get("exec", ["bash"])
+
+    if not os.path.exists(socket_path):
+        print(f"E: proxy socket not found: {socket_path}", file=sys.stderr)
+        sys.exit(1)
+
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(128)
+    port = server_sock.getsockname()[1]
+
+    parent_pid = os.getpid()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(1, signal.SIGTERM)
+        except Exception:
+            pass
+        if os.getppid() != parent_pid:
+            os._exit(0)
+        try:
+            os.setsid()
+        except OSError:
+            pass
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+        _serve(server_sock, socket_path)
+        os._exit(0)
+
+    server_sock.close()
+
+    auth = f"{userinfo}@" if userinfo else ""
+    proxy_url = f"{scheme}://{auth}{proxy_host}:{port}"
+
+    for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        os.environ[var] = proxy_url
+    os.environ["NO_PROXY"] = no_proxy
+    os.environ["no_proxy"] = no_proxy
+    os.environ["NODE_USE_ENV_PROXY"] = "1"
+
+    os.execvp(exec_cmd[0], exec_cmd)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+PROXY_DEFAULT_PORTS = {
+    "http": 80,
+    "https": 443,
+    "socks4": 1080,
+    "socks4a": 1080,
+    "socks5": 1080,
+    "socks5h": 1080,
+}
+
+PROXY_CONTAINER_SCHEMES = {
+    "http": "http",
+    "https": "https",
+    "socks4": "socks4a",
+    "socks4a": "socks4a",
+    "socks5": "socks5h",
+    "socks5h": "socks5h",
+}
+
+CONTAINER_PROXY_DIR = "/run/acli-proxy"
+CONTAINER_PROXY_SOCKET = f"{CONTAINER_PROXY_DIR}/proxy.sock"
+CONTAINER_PROXY_SCRIPT = f"{CONTAINER_PROXY_DIR}/proxy_forwarder.py"
+CONTAINER_PROXY_CONFIG = f"{CONTAINER_PROXY_DIR}/config.json"
+
+TINYPROXY_PRESETS: dict[str, dict[str, tuple]] = {
+    "apt": {
+        "domains": (
+            "deb.debian.org",
+            "*.deb.debian.org",
+            "security.debian.org",
+            "ftp.debian.org",
+            "*.debian.org",
+            "archive.ubuntu.com",
+            "security.ubuntu.com",
+            "*.archive.ubuntu.com",
+        ),
+        "ports": (443,),
+    },
+    "github": {
+        "domains": (
+            "github.com",
+            "*.github.com",
+            "githubusercontent.com",
+            "*.githubusercontent.com",
+            "ghcr.io",
+            "*.ghcr.io",
+            "github.io",
+            "*.github.io",
+        ),
+        "ports": (443,),
+    },
+    "npm": {
+        "domains": (
+            "registry.npmjs.org",
+            "npmjs.org",
+            "*.npmjs.org",
+            "npmjs.com",
+            "*.npmjs.com",
+            "registry.yarnpkg.com",
+            "nodejs.org",
+            "*.nodejs.org",
+        ),
+        "ports": (443,),
+    },
+    "pypi": {
+        "domains": (
+            "pypi.org",
+            "*.pypi.org",
+            "files.pythonhosted.org",
+            "*.pythonhosted.org",
+            "pypi.python.org",
+        ),
+        "ports": (443,),
+    },
+    "cargo": {
+        "domains": (
+            "crates.io",
+            "*.crates.io",
+            "static.rust-lang.org",
+            "sh.rustup.rs",
+        ),
+        "ports": (443,),
+    },
+    "go": {
+        "domains": (
+            "proxy.golang.org",
+            "sum.golang.org",
+            "index.golang.org",
+            "pkg.go.dev",
+            "dl.google.com",
+        ),
+        "ports": (443,),
+    },
+    "docker": {
+        "domains": (
+            "registry-1.docker.io",
+            "auth.docker.io",
+            "index.docker.io",
+            "*.docker.io",
+            "production.cloudflare.docker.com",
+            "*.docker.com",
+        ),
+        "ports": (443,),
+    },
+    "uv": {
+        "domains": (
+            "astral.sh",
+            "*.astral.sh",
+            "pypi.org",
+            "*.pypi.org",
+            "files.pythonhosted.org",
+            "*.pythonhosted.org",
+            "github.com",
+            "*.github.com",
+            "*.githubusercontent.com",
+        ),
+        "ports": (443,),
+    },
+    "rubygems": {
+        "domains": (
+            "rubygems.org",
+            "*.rubygems.org",
+        ),
+        "ports": (443,),
+    },
+    "maven": {
+        "domains": (
+            "repo1.maven.org",
+            "repo.maven.apache.org",
+        ),
+        "ports": (443,),
+    },
+    "nuget": {
+        "domains": (
+            "api.nuget.org",
+            "*.nuget.org",
+        ),
+        "ports": (443,),
+    },
+    "anthropic": {
+        "domains": (
+            "api.anthropic.com",
+            "claude.ai",
+            "console.anthropic.com",
+            "platform.claude.com",
+        ),
+        "ports": (443,),
+    },
+    "claude": {
+        "domains": (
+            "api.anthropic.com",
+            "claude.ai",
+            "console.anthropic.com",
+            "platform.claude.com",
+        ),
+        "ports": (443,),
+    },
+    "openai": {
+        "domains": (
+            "api.openai.com",
+            "chatgpt.com",
+            "auth.openai.com",
+        ),
+        "ports": (443,),
+    },
+    "codex": {
+        "domains": (
+            "api.openai.com",
+            "chatgpt.com",
+            "auth.openai.com",
+        ),
+        "ports": (443,),
+    },
+    "mistral": {
+        "domains": (
+            "api.mistral.ai",
+            "console.mistral.ai",
+        ),
+        "ports": (443,),
+    },
+    "vibe": {
+        "domains": (
+            "api.mistral.ai",
+            "console.mistral.ai",
+        ),
+        "ports": (443,),
+    },
+    "google": {
+        "domains": (
+            "generativelanguage.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+            "*.googleapis.com",
+        ),
+        "ports": (443,),
+    },
+    "copilot": {
+        "domains": (
+            "api.githubcopilot.com",
+            "copilot-proxy.githubusercontent.com",
+            "github.com",
+            "api.github.com",
+        ),
+        "ports": (443,),
+    },
+    "huggingface": {
+        "domains": (
+            "huggingface.co",
+            "*.huggingface.co",
+            "*.hf.co",
+        ),
+        "ports": (443,),
+    },
+}
+
+DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
+
+
+@dataclass(frozen=True)
+class TinyproxyConfig:
+    filter_patterns: tuple[str, ...]
+    connect_ports: tuple[int, ...]
+    allowed_hosts: tuple[str, ...]
+
+
+def _escape_bre(text: str) -> str:
+    out = []
+    for ch in text:
+        if ch in r"\.[]^*$":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _domain_to_bre_patterns(domain: str) -> list[str]:
+    if domain.startswith("*."):
+        base = domain[2:]
+        return [rf"\.{_escape_bre(base)}$"]
+    try:
+        ip_obj = ipaddress.ip_address(domain)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            escaped = _escape_bre(domain)
+            return [f"^{escaped}$", rf"^\[{escaped}\]$"]
+    except ValueError:
+        pass
+    return [f"^{_escape_bre(domain)}$"]
+
+
+def _validate_tinyproxy_host(host: str, raw_entry: str) -> str:
+    if not host:
+        raise ValueError(f"Missing host in tinyproxy rule {raw_entry!r}")
+    if any(ch.isspace() for ch in host):
+        raise ValueError(f"Host must not contain whitespace in tinyproxy rule {raw_entry!r}")
+
+    # IPv4/IPv6 literal
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+
+    check_host = host[2:] if host.startswith("*.") else host
+    if not check_host or check_host.startswith(".") or check_host.endswith(".") or ".." in check_host:
+        raise ValueError(f"Invalid host in tinyproxy rule {raw_entry!r}")
+
+    for label in check_host.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            raise ValueError(f"Invalid host label in tinyproxy rule {raw_entry!r}")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
+            raise ValueError(f"Invalid character in host in tinyproxy rule {raw_entry!r}")
+    return host.lower()
+
+
+def parse_tinyproxy_spec(raw_spec: str) -> TinyproxyConfig:
+    spec = raw_spec.strip()
+    if not spec:
+        return TinyproxyConfig(filter_patterns=(), connect_ports=(443,), allowed_hosts=())
+
+    tokens = [tok.strip() for tok in spec.split(",")]
+    non_empty = [tok for tok in tokens if tok]
+    if not non_empty:
+        raise ValueError(f"Invalid tinyproxy specification: {raw_spec!r}")
+
+    patterns: list[str] = []
+    seen_patterns: set[str] = set()
+    ports: set[int] = set()
+    allowed_hosts: list[str] = []
+    seen_hosts: set[str] = set()
+
+    def add_host(host_pattern: str):
+        if host_pattern not in seen_hosts:
+            seen_hosts.add(host_pattern)
+            allowed_hosts.append(host_pattern)
+        for pat in _domain_to_bre_patterns(host_pattern):
+            if pat not in seen_patterns:
+                seen_patterns.add(pat)
+                patterns.append(pat)
+
+    for entry in non_empty:
+        if any(ch.isspace() for ch in entry):
+            raise ValueError(f"Tinyproxy rule must not contain whitespace: {entry!r}")
+
+        lower = entry.lower()
+        if ":" not in entry and "/" not in entry and "." not in entry and lower in TINYPROXY_PRESETS:
+            preset = TINYPROXY_PRESETS[lower]
+            for dom in preset["domains"]:
+                add_host(dom)
+            ports.update(preset["ports"])
+            continue
+
+        # Parse custom domain / host[:port] / http(s)://host[:port]
+        scheme = None
+        target = entry
+        if "://" in target:
+            scheme_part, rest = target.split("://", 1)
+            scheme = scheme_part.lower()
+            if scheme not in ("http", "https"):
+                raise ValueError(f"Unsupported scheme in tinyproxy rule {entry!r} (only http/https supported)")
+            if "/" in rest and rest.rstrip("/") != rest.split("/", 1)[0]:
+                raise ValueError(f"Tinyproxy rule must not include a URL path: {entry!r}")
+            target = rest.rstrip("/")
+        elif "/" in target:
+            raise ValueError(f"Tinyproxy rule must not include a path: {entry!r}")
+
+        host_part: str
+        port: int | None = None
+
+        if target.startswith("["):
+            close_idx = target.find("]")
+            if close_idx == -1:
+                raise ValueError(f"Invalid IPv6 host in tinyproxy rule {entry!r}")
+            host_part = target[1:close_idx]
+            remainder = target[close_idx + 1 :]
+            if remainder:
+                if not remainder.startswith(":"):
+                    raise ValueError(f"Invalid port syntax in tinyproxy rule {entry!r}")
+                port_str = remainder[1:]
+                if not port_str.isdigit():
+                    raise ValueError(f"Invalid port in tinyproxy rule {entry!r}")
+                port = int(port_str)
+        elif ":" in target:
+            if target.count(":") > 1:
+                # Bare IPv6 address without brackets or port
+                try:
+                    ipaddress.ip_address(target)
+                    host_part = target
+                except ValueError as e:
+                    raise ValueError(f"Invalid host/port in tinyproxy rule {entry!r}") from e
+            else:
+                host_part, port_str = target.rsplit(":", 1)
+                if not port_str.isdigit():
+                    raise ValueError(f"Invalid port in tinyproxy rule {entry!r}")
+                port = int(port_str)
+        else:
+            host_part = target
+
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"Port must be between 1 and 65535 in tinyproxy rule {entry!r}")
+
+        is_single_label = (
+            "." not in host_part
+            and ":" not in host_part
+            and host_part.lower() != "localhost"
+        )
+        if is_single_label and port is None and scheme is None:
+            available = ", ".join(sorted(TINYPROXY_PRESETS))
+            raise ValueError(
+                f"Unknown tinyproxy source preset {entry!r} "
+                f"(available presets: {available}; for custom hosts specify a domain or host:port)"
+            )
+
+        validated_host = _validate_tinyproxy_host(host_part, entry)
+        add_host(validated_host)
+
+        if port is not None:
+            ports.add(port)
+        elif scheme == "http":
+            ports.add(80)
+        else:
+            ports.add(443)
+
+    return TinyproxyConfig(
+        filter_patterns=tuple(patterns),
+        connect_ports=tuple(sorted(ports) or [443]),
+        allowed_hosts=tuple(allowed_hosts),
+    )
+
+
+def compute_no_proxy(allowed_hosts: tuple[str, ...]) -> str:
+    entries = ["localhost", "127.0.0.1", "::1"]
+    for host in allowed_hosts:
+        h = host.lower().removeprefix("*.")
+        if h == "localhost" or h.endswith(".localhost"):
+            if "localhost" in entries:
+                entries.remove("localhost")
+        elif h == "127.0.0.1" or h.startswith("127."):
+            if "127.0.0.1" in entries:
+                entries.remove("127.0.0.1")
+        elif h == "::1":
+            if "::1" in entries:
+                entries.remove("::1")
+    return ",".join(entries)
+
+
+def find_tinyproxy_binary() -> str | None:
+    binary = shutil.which("tinyproxy")
+    if binary:
+        return binary
+    for candidate in ("/usr/sbin/tinyproxy", "/usr/local/sbin/tinyproxy", "/sbin/tinyproxy"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def build_tinyproxy_conf(
+    port: int,
+    log_path: Path,
+    connect_ports: tuple[int, ...],
+    filter_path: Path | None = None,
+) -> str:
+    lines = [
+        f"Port {port}",
+        "Listen 127.0.0.1",
+        "Timeout 600",
+        "MaxClients 100",
+        "Allow 127.0.0.1",
+        "LogLevel Error",
+        f'LogFile "{log_path}"',
+    ]
+    for cport in connect_ports or (443,):
+        lines.append(f"ConnectPort {cport}")
+    if filter_path is not None:
+        lines.append(f'Filter "{filter_path}"')
+        lines.append("FilterDefaultDeny Yes")
+    return "\n".join(lines) + "\n"
+
+
+class TinyproxyServer:
+    def __init__(
+        self,
+        config: TinyproxyConfig,
+        binary: str | None = None,
+        startup_timeout: float = 5.0,
+    ):
+        self.config = config
+        self.binary = binary
+        self.startup_timeout = startup_timeout
+        self.temp_dir: Path | None = None
+        self.config_path: Path | None = None
+        self.filter_path: Path | None = None
+        self.log_path: Path | None = None
+        self.port: int | None = None
+        self._proc: subprocess.Popen | None = None
+
+    def start(self):
+        binary = self.binary or find_tinyproxy_binary()
+        if not binary:
+            raise FileNotFoundError(
+                "tinyproxy binary not found in PATH or /usr/sbin/tinyproxy; please install tinyproxy"
+            )
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="acli-tinyproxy-"))
+        os.chmod(temp_dir, 0o700)
+        self.temp_dir = temp_dir
+        self.log_path = temp_dir / "tinyproxy.log"
+        self.config_path = temp_dir / "tinyproxy.conf"
+
+        try:
+            self.port = _pick_free_local_port()
+            if self.config.filter_patterns:
+                self.filter_path = temp_dir / "filter"
+                self.filter_path.write_text(
+                    "\n".join(self.config.filter_patterns) + "\n",
+                    encoding="utf-8",
+                )
+            else:
+                self.filter_path = None
+
+            conf_text = build_tinyproxy_conf(
+                port=self.port,
+                log_path=self.log_path,
+                connect_ports=self.config.connect_ports,
+                filter_path=self.filter_path,
+            )
+            self.config_path.write_text(conf_text, encoding="utf-8")
+
+            self._proc = subprocess.Popen(
+                [binary, "-d", "-c", str(self.config_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            deadline = time.monotonic() + self.startup_timeout
+            while time.monotonic() < deadline:
+                ret = self._proc.poll()
+                if ret is not None:
+                    stderr_text = ""
+                    if self._proc.stderr is not None:
+                        try:
+                            stderr_text = self._proc.stderr.read().strip()
+                        except Exception:
+                            pass
+                    log_text = ""
+                    if self.log_path.is_file():
+                        try:
+                            log_text = self.log_path.read_text(encoding="utf-8", errors="ignore").strip()
+                        except Exception:
+                            pass
+                    details = "; ".join(part for part in (stderr_text, log_text) if part)
+                    raise RuntimeError(
+                        f"tinyproxy exited prematurely with code {ret}"
+                        + (f": {details}" if details else "")
+                    )
+                try:
+                    with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                        return
+                except OSError:
+                    time.sleep(0.05)
+
+            raise RuntimeError(f"Timed out waiting for tinyproxy to listen on 127.0.0.1:{self.port}")
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+        if self.temp_dir is not None:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = None
+
+    def __enter__(self) -> "TinyproxyServer":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    scheme: str
+    container_scheme: str
+    host: str
+    port: int
+    userinfo: str
+    container_host: str
+    add_host: str | None
+
+
+def parse_proxy_url(raw_proxy: str) -> ProxyConfig:
+    proxy_str = raw_proxy.strip()
+    if not proxy_str:
+        raise ValueError("Proxy URL cannot be empty")
+    if any(ch.isspace() for ch in proxy_str):
+        raise ValueError(f"Proxy URL must not contain whitespace: {raw_proxy!r}")
+
+    normalized = proxy_str if "://" in proxy_str else f"http://{proxy_str}"
+    parsed = urllib.parse.urlsplit(normalized)
+
+    scheme = parsed.scheme.lower()
+    if scheme not in PROXY_DEFAULT_PORTS:
+        supported = ", ".join(sorted(PROXY_DEFAULT_PORTS))
+        raise ValueError(f"Unsupported proxy scheme {scheme!r} (supported: {supported})")
+
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError(f"Proxy URL must not include a path, query, or fragment: {raw_proxy!r}")
+
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Proxy URL is missing a host: {raw_proxy!r}")
+
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"Invalid proxy port in {raw_proxy!r}: {e}") from e
+
+    if port is None:
+        port = PROXY_DEFAULT_PORTS[scheme]
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Proxy port must be between 1 and 65535: {port}")
+
+    userinfo = ""
+    if "@" in parsed.netloc:
+        userinfo, _ = parsed.netloc.rsplit("@", 1)
+
+    container_scheme = PROXY_CONTAINER_SCHEMES[scheme]
+    container_host = "127.0.0.1"
+    add_host = None
+
+    if scheme == "https":
+        is_ip = False
+        try:
+            ipaddress.ip_address(host)
+            is_ip = True
+        except ValueError:
+            pass
+        if not is_ip:
+            container_host = host
+            if host.lower() != "localhost":
+                add_host = f"{host}:127.0.0.1"
+
+    return ProxyConfig(
+        scheme=scheme,
+        container_scheme=container_scheme,
+        host=host,
+        port=port,
+        userinfo=userinfo,
+        container_host=container_host,
+        add_host=add_host,
+    )
+
+
+def _pipe_sockets(src: socket.socket, dst: socket.socket):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class HostProxyBridge:
+    def __init__(
+        self,
+        config: ProxyConfig,
+        connect_timeout: float = 30.0,
+        no_proxy: str = DEFAULT_NO_PROXY,
+    ):
+        self.config = config
+        self.connect_timeout = connect_timeout
+        self.no_proxy = no_proxy
+        self.temp_dir: Path | None = None
+        self.socket_path: Path | None = None
+        self.forwarder_path: Path | None = None
+        self.config_path: Path | None = None
+        self._server_sock: socket.socket | None = None
+        self._stop_event = threading.Event()
+        self._wakeup_r: int | None = None
+        self._wakeup_w: int | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._active_sockets: set[socket.socket] = set()
+        self._sockets_lock = threading.Lock()
+
+    def _register_socket(self, sock: socket.socket):
+        with self._sockets_lock:
+            self._active_sockets.add(sock)
+
+    def _unregister_socket(self, sock: socket.socket):
+        with self._sockets_lock:
+            self._active_sockets.discard(sock)
+
+    def _handle_client(self, client_sock: socket.socket):
+        upstream_sock = None
+        self._register_socket(client_sock)
+        try:
+            upstream_sock = socket.create_connection(
+                (self.config.host, self.config.port),
+                timeout=self.connect_timeout,
+            )
+            upstream_sock.settimeout(None)
+            try:
+                upstream_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self._register_socket(upstream_sock)
+
+            t = threading.Thread(
+                target=_pipe_sockets,
+                args=(upstream_sock, client_sock),
+                daemon=True,
+            )
+            t.start()
+            _pipe_sockets(client_sock, upstream_sock)
+            t.join()
+        except OSError:
+            pass
+        finally:
+            self._unregister_socket(client_sock)
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            if upstream_sock is not None:
+                self._unregister_socket(upstream_sock)
+                try:
+                    upstream_sock.close()
+                except OSError:
+                    pass
+
+    def _accept_loop(self):
+        assert self._server_sock is not None
+        assert self._wakeup_r is not None
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self._server_sock, selectors.EVENT_READ)
+            sel.register(self._wakeup_r, selectors.EVENT_READ)
+            while not self._stop_event.is_set():
+                try:
+                    events = sel.select()
+                except OSError:
+                    break
+                for key, _ in events:
+                    if key.fileobj == self._wakeup_r:
+                        return
+                    try:
+                        client_sock, _ = self._server_sock.accept()
+                    except OSError:
+                        return
+                    threading.Thread(
+                        target=self._handle_client,
+                        args=(client_sock,),
+                        daemon=True,
+                    ).start()
+        finally:
+            sel.close()
+
+    def start(self):
+        temp_dir = Path(tempfile.mkdtemp(prefix="acli-proxy-"))
+        sock_path = temp_dir / "proxy.sock"
+        if len(str(sock_path).encode("utf-8")) >= 100:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            temp_dir = Path(tempfile.mkdtemp(prefix="acli-p-", dir="/tmp"))
+            sock_path = temp_dir / "proxy.sock"
+
+        os.chmod(temp_dir, 0o700)
+        self.temp_dir = temp_dir
+        self.socket_path = sock_path
+        self.forwarder_path = temp_dir / "proxy_forwarder.py"
+        self.config_path = temp_dir / "config.json"
+
+        try:
+            self.forwarder_path.write_text(CONTAINER_PROXY_FORWARDER, encoding="utf-8")
+            os.chmod(self.forwarder_path, 0o755)
+
+            cfg_data = {
+                "socket": CONTAINER_PROXY_SOCKET,
+                "scheme": self.config.container_scheme,
+                "host": self.config.container_host,
+                "userinfo": self.config.userinfo,
+                "no_proxy": self.no_proxy,
+                "exec": ["bash"],
+            }
+            self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+            os.chmod(self.config_path, 0o644)
+
+            server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server_sock.bind(str(self.socket_path))
+            os.chmod(self.socket_path, 0o666)
+            server_sock.listen(128)
+            self._server_sock = server_sock
+            self._wakeup_r, self._wakeup_w = os.pipe()
+
+            self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+            self._accept_thread.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        self._stop_event.set()
+        if self._wakeup_w is not None:
+            try:
+                os.write(self._wakeup_w, b"x")
+            except OSError:
+                pass
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        with self._sockets_lock:
+            sockets_to_close = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets_to_close:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=2.0)
+            self._accept_thread = None
+        for fd_attr in ("_wakeup_r", "_wakeup_w"):
+            fd = getattr(self, fd_attr)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, fd_attr, None)
+        if self.temp_dir is not None:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = None
+
+    def __enter__(self) -> "HostProxyBridge":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
+
+
+def has_conflicting_network_opt(container_opts: list[str]) -> bool:
+    for opt in container_opts:
+        if opt in ("--network", "--net", "--http-proxy", "--dns") or opt.startswith(
+            ("--network=", "--net=", "--http-proxy=", "--dns=")
+        ):
+            return True
+    return False
+
+
+def build_proxy_entrypoint_cmd() -> list[str]:
+    return [
+        "sh",
+        "-c",
+        (
+            'PY=""; '
+            'for cand in "$HOME/.local/bin/python3" /root/.local/bin/python3 '
+            '"$(command -v python3 2>/dev/null)" /usr/bin/python3; do '
+            'if [ -n "$cand" ] && [ -x "$cand" ]; then PY="$cand"; break; fi; '
+            "done; "
+            'if [ -z "$PY" ]; then '
+            'echo "E: python3 not found inside container for --proxy" >&2; exit 1; '
+            "fi; "
+            f'exec "$PY" {CONTAINER_PROXY_SCRIPT}'
+        ),
+    ]
+
+
 def copy_with_cow_rsync_fallback(src: Path, dst: Path):
     dst.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1578,6 +2588,14 @@ def main():
     parser.add_argument("--tools", default=None, help="Comma-separated tools to mount (copilot, vibe, antigravity, claude, codex, cline, pi)")
     parser.add_argument("--memory", default=None, help="Memory limit for container (default: 16G)")
     parser.add_argument("--userns", default=None, help="User namespace mode for Podman (e.g. keep-id:uid=0,gid=0, none)")
+    parser.add_argument("--proxy", default=None, help="Force all container network traffic through this proxy URL (e.g. http://127.0.0.1:8080, socks5://127.0.0.1:1080) and block all direct network access")
+    parser.add_argument(
+        "--tinyproxy",
+        nargs="?",
+        const="",
+        default=None,
+        help="Automatically launch tinyproxy and force all container traffic through it; optionally pass a comma-separated allowlist of package sources and domain[:port] entries (e.g. 'apt,github,npm,pypi,cargo,machine.localhost:80')",
+    )
     parser.add_argument("--container-opts", default=None, help="Additional options passed to 'podman run' (e.g. --container-opts '-v /dev/fuse:/dev/fuse')")
     parser.add_argument("--rebuild", action="store_true", help="Force rebuild the agcli-base image")
 
@@ -1681,6 +2699,62 @@ def main():
     except ValueError as e:
         print(f"E: invalid --container-opts/ACLI_CONTAINER_OPTS value: {e}", file=sys.stderr)
         sys.exit(2)
+
+    if args.proxy is not None and args.proxy.strip() and args.tinyproxy is not None:
+        print("E: --proxy and --tinyproxy cannot be used together", file=sys.stderr)
+        sys.exit(2)
+
+    proxy_raw = ""
+    tinyproxy_spec: str | None = None
+
+    if args.tinyproxy is not None:
+        tinyproxy_spec = args.tinyproxy
+    elif args.proxy is not None:
+        proxy_raw = args.proxy.strip()
+    else:
+        env_proxy = os.environ.get("ACLI_PROXY", "").strip()
+        env_tinyproxy_raw = os.environ.get("ACLI_TINYPROXY")
+        env_tinyproxy: str | None = None
+        if env_tinyproxy_raw is not None:
+            stripped_tp = env_tinyproxy_raw.strip()
+            if stripped_tp and stripped_tp.lower() not in ("0", "false", "no", "off"):
+                if stripped_tp.lower() in ("1", "true", "yes", "on"):
+                    env_tinyproxy = ""
+                else:
+                    env_tinyproxy = stripped_tp
+        if env_proxy and env_tinyproxy is not None:
+            print("E: ACLI_PROXY and ACLI_TINYPROXY cannot be used together", file=sys.stderr)
+            sys.exit(2)
+        proxy_raw = env_proxy
+        tinyproxy_spec = env_tinyproxy
+
+    proxy_config: ProxyConfig | None = None
+    tinyproxy_config: TinyproxyConfig | None = None
+
+    if tinyproxy_spec is not None:
+        try:
+            tinyproxy_config = parse_tinyproxy_spec(tinyproxy_spec)
+        except ValueError as e:
+            print(f"E: invalid --tinyproxy/ACLI_TINYPROXY value: {e}", file=sys.stderr)
+            sys.exit(2)
+        if has_conflicting_network_opt(extra_container_opts):
+            print(
+                "E: --network/--net/--http-proxy/--dns in --container-opts cannot be used with --tinyproxy",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    elif proxy_raw:
+        try:
+            proxy_config = parse_proxy_url(proxy_raw)
+        except ValueError as e:
+            print(f"E: invalid --proxy/ACLI_PROXY value: {e}", file=sys.stderr)
+            sys.exit(2)
+        if has_conflicting_network_opt(extra_container_opts):
+            print(
+                "E: --network/--net/--http-proxy/--dns in --container-opts cannot be used with --proxy",
+                file=sys.stderr,
+            )
+            sys.exit(2)
 
     volumes = []
     home_path = Path.home()
@@ -2028,37 +3102,68 @@ def main():
     elif acli_userns and acli_userns not in ("none", "off", "false"):
         userns_opts = [f"--userns={acli_userns}"]
 
-    mounted_destinations = set()
-    filtered_volumes = filter_mounts(volumes, mounted_destinations)
-    filtered_project_mount = filter_mounts(["-v", f"{project_dir}:{project_dir}"], mounted_destinations)
-    filtered_git_mounts = filter_mounts(git_mounts, mounted_destinations)
-    filtered_gitignore_mounts = filter_mounts(gitignore_mounts, mounted_destinations)
-    filtered_workspace_ro_mounts = filter_mounts(workspace_ro_mounts, mounted_destinations)
-    filtered_env_mask_mounts = filter_mounts(env_mask_mounts, mounted_destinations)
+    with contextlib.ExitStack() as stack:
+        proxy_net_opts = []
+        proxy_mounts = []
+        container_cmd = ["bash"]
 
-    cmd = (
-        ["podman", "run", "-it", "--rm", "--name", container_name]
-        + userns_opts
-        + [
-            "--cap-drop=ALL",
-            "--cap-add=CHOWN",
-            "--cap-add=DAC_OVERRIDE",
-            "--cap-add=FOWNER",
-            "--cap-add=SETGID",
-            "--cap-add=SETUID",
-            "--security-opt=no-new-privileges",
-        ]
-        + extra_container_opts
-        + filtered_volumes
-        + filtered_project_mount
-        + filtered_git_mounts
-        + filtered_gitignore_mounts
-        + filtered_workspace_ro_mounts
-        + filtered_env_mask_mounts
-        + ["--workdir", project_dir, "--memory", acli_memory, "agcli-base", "bash"]
-    )
+        no_proxy_value = DEFAULT_NO_PROXY
+        if tinyproxy_config is not None:
+            try:
+                tinyproxy_server = stack.enter_context(TinyproxyServer(tinyproxy_config))
+            except (FileNotFoundError, RuntimeError, OSError) as e:
+                print(f"E: failed to start tinyproxy: {e}", file=sys.stderr)
+                sys.exit(1)
+            proxy_config = parse_proxy_url(f"http://127.0.0.1:{tinyproxy_server.port}")
+            no_proxy_value = compute_no_proxy(tinyproxy_config.allowed_hosts)
 
-    res = subprocess.run(cmd)
+        if proxy_config is not None:
+            bridge = stack.enter_context(HostProxyBridge(proxy_config, no_proxy=no_proxy_value))
+            proxy_net_opts = ["--network=none", "--http-proxy=false"]
+            if proxy_config.add_host:
+                proxy_net_opts.append(f"--add-host={proxy_config.add_host}")
+            proxy_mounts = [
+                "-v", f"{bridge.socket_path}:{CONTAINER_PROXY_SOCKET}",
+                "-v", f"{bridge.forwarder_path}:{CONTAINER_PROXY_SCRIPT}:ro",
+                "-v", f"{bridge.config_path}:{CONTAINER_PROXY_CONFIG}:ro",
+            ]
+            container_cmd = build_proxy_entrypoint_cmd()
+
+        mounted_destinations = set()
+        filtered_proxy_mounts = filter_mounts(proxy_mounts, mounted_destinations)
+        filtered_volumes = filter_mounts(volumes, mounted_destinations)
+        filtered_project_mount = filter_mounts(["-v", f"{project_dir}:{project_dir}"], mounted_destinations)
+        filtered_git_mounts = filter_mounts(git_mounts, mounted_destinations)
+        filtered_gitignore_mounts = filter_mounts(gitignore_mounts, mounted_destinations)
+        filtered_workspace_ro_mounts = filter_mounts(workspace_ro_mounts, mounted_destinations)
+        filtered_env_mask_mounts = filter_mounts(env_mask_mounts, mounted_destinations)
+
+        cmd = (
+            ["podman", "run", "-it", "--rm", "--name", container_name]
+            + userns_opts
+            + [
+                "--cap-drop=ALL",
+                "--cap-add=CHOWN",
+                "--cap-add=DAC_OVERRIDE",
+                "--cap-add=FOWNER",
+                "--cap-add=SETGID",
+                "--cap-add=SETUID",
+                "--security-opt=no-new-privileges",
+            ]
+            + proxy_net_opts
+            + extra_container_opts
+            + filtered_proxy_mounts
+            + filtered_volumes
+            + filtered_project_mount
+            + filtered_git_mounts
+            + filtered_gitignore_mounts
+            + filtered_workspace_ro_mounts
+            + filtered_env_mask_mounts
+            + ["--workdir", project_dir, "--memory", acli_memory, "agcli-base"]
+            + container_cmd
+        )
+
+        res = subprocess.run(cmd)
     sys.exit(res.returncode)
 
 

@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
+import json
 import os
+import re
 import runpy
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 
-from acli import copy_with_cow_rsync_fallback, get_ignored_paths, main
+from acli import (
+    CONTAINER_PROXY_CONFIG,
+    CONTAINER_PROXY_SCRIPT,
+    CONTAINER_PROXY_SOCKET,
+    TINYPROXY_PRESETS,
+    HostProxyBridge,
+    TinyproxyServer,
+    build_tinyproxy_conf,
+    compute_no_proxy,
+    copy_with_cow_rsync_fallback,
+    get_ignored_paths,
+    has_conflicting_network_opt,
+    main,
+    parse_proxy_url,
+    parse_tinyproxy_spec,
+)
 
 
 class TestCopyWithCowRsyncFallback(unittest.TestCase):
@@ -1219,12 +1240,800 @@ class TestMainFunction(unittest.TestCase):
             self.assertIn(f"--cap-add={cap}", run_cmd)
 
     @patch("acli.subprocess.run")
+    def test_main_proxy_cli_and_env(self, mock_run):
+        captured_configs = []
+        captured_temp_dirs = []
+
+        def run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+            if len(cmd) >= 2 and cmd[0] == "podman" and cmd[1] == "run":
+                for idx, arg in enumerate(cmd):
+                    if arg == "-v" and idx + 1 < len(cmd):
+                        val = cmd[idx + 1]
+                        if f":{CONTAINER_PROXY_CONFIG}:ro" in val:
+                            host_cfg = Path(val.split(":", 1)[0])
+                            captured_temp_dirs.append(host_cfg.parent)
+                            captured_configs.append(json.loads(host_cfg.read_text(encoding="utf-8")))
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = run_side_effect
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        def get_podman_run_cmd():
+            for call_args in mock_run.call_args_list:
+                args_list = call_args[0][0]
+                if len(args_list) >= 2 and args_list[0] == "podman" and args_list[1] == "run":
+                    return args_list
+            return None
+
+        # Case 1: --proxy on CLI with HTTP proxy + auth
+        mock_run.reset_mock()
+        captured_configs.clear()
+        captured_temp_dirs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home):
+            with patch(
+                "sys.argv",
+                ["acli", str(self.p_path), "--proxy", "http://alice:secret@127.0.0.1:8080"],
+            ):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        cmd = get_podman_run_cmd()
+        self.assertIsNotNone(cmd)
+        self.assertIn("--network=none", cmd)
+        self.assertIn("--http-proxy=false", cmd)
+        self.assertNotIn("--dns=none", cmd)
+        # Credentials must not leak into podman run argv
+        self.assertFalse(any("alice:secret" in arg for arg in cmd))
+        self.assertTrue(any(arg.endswith(f":{CONTAINER_PROXY_SOCKET}") for arg in cmd))
+        self.assertTrue(any(arg.endswith(f":{CONTAINER_PROXY_SCRIPT}:ro") for arg in cmd))
+        self.assertTrue(any(arg.endswith(f":{CONTAINER_PROXY_CONFIG}:ro") for arg in cmd))
+        self.assertEqual(cmd[-3:-1], ["sh", "-c"])
+        self.assertIn(CONTAINER_PROXY_SCRIPT, cmd[-1])
+        self.assertEqual(len(captured_configs), 1)
+        self.assertEqual(captured_configs[0]["scheme"], "http")
+        self.assertEqual(captured_configs[0]["host"], "127.0.0.1")
+        self.assertEqual(captured_configs[0]["userinfo"], "alice:secret")
+        self.assertEqual(captured_configs[0]["socket"], CONTAINER_PROXY_SOCKET)
+        # Temp dir must be cleaned up after podman run finishes
+        self.assertFalse(captured_temp_dirs[0].exists())
+
+        # Case 2: ACLI_PROXY env var with https proxy hostname adds --add-host
+        mock_run.reset_mock()
+        captured_configs.clear()
+        captured_temp_dirs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home):
+            with patch.dict(os.environ, {"ACLI_PROXY": "https://proxy.corp.local:8443"}):
+                with patch("sys.argv", ["acli", str(self.p_path)]):
+                    with patch("sys.exit") as mock_exit:
+                        main()
+                        mock_exit.assert_called_once_with(0)
+
+        cmd = get_podman_run_cmd()
+        self.assertIn("--network=none", cmd)
+        self.assertIn("--add-host=proxy.corp.local:127.0.0.1", cmd)
+        self.assertEqual(captured_configs[0]["scheme"], "https")
+        self.assertEqual(captured_configs[0]["host"], "proxy.corp.local")
+        self.assertFalse(captured_temp_dirs[0].exists())
+
+        # Case 3: CLI --proxy "" overrides and disables ACLI_PROXY
+        mock_run.reset_mock()
+        with patch("pathlib.Path.home", return_value=fake_home):
+            with patch.dict(os.environ, {"ACLI_PROXY": "http://127.0.0.1:8080"}):
+                with patch("sys.argv", ["acli", str(self.p_path), "--proxy", ""]):
+                    with patch("sys.exit") as mock_exit:
+                        main()
+                        mock_exit.assert_called_once_with(0)
+
+        cmd = get_podman_run_cmd()
+        self.assertNotIn("--network=none", cmd)
+        self.assertEqual(cmd[-1], "bash")
+
+        # Case 4: CLI --proxy overrides ACLI_PROXY with socks5 -> socks5h
+        mock_run.reset_mock()
+        captured_configs.clear()
+        captured_temp_dirs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home):
+            with patch.dict(os.environ, {"ACLI_PROXY": "http://127.0.0.1:8080"}):
+                with patch(
+                    "sys.argv",
+                    ["acli", str(self.p_path), "--proxy", "socks5://127.0.0.1:1080"],
+                ):
+                    with patch("sys.exit") as mock_exit:
+                        main()
+                        mock_exit.assert_called_once_with(0)
+
+        self.assertEqual(captured_configs[0]["scheme"], "socks5h")
+        self.assertFalse(captured_temp_dirs[0].exists())
+
+    @patch("acli.subprocess.run")
+    def test_main_proxy_invalid_and_conflicting_opts(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+
+        with patch("sys.argv", ["acli", str(self.p_path), "--proxy", "ftp://127.0.0.1:21"]):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 2)
+
+        for conflicting in (
+            "--network host",
+            "--network=bridge",
+            "--net host",
+            "--net=slirp4netns",
+            "--http-proxy=true",
+            "--dns 8.8.8.8",
+        ):
+            with patch(
+                "sys.argv",
+                [
+                    "acli",
+                    str(self.p_path),
+                    "--proxy",
+                    "http://127.0.0.1:8080",
+                    f"--container-opts={conflicting}",
+                ],
+            ), patch("sys.stderr", new_callable=MagicMock) as mock_stderr:
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 2)
+                stderr_output = "".join(
+                    call_args.args[0] for call_args in mock_stderr.write.call_args_list
+                )
+                self.assertIn("cannot be used with --proxy", stderr_output)
+
+    @patch("acli.subprocess.run")
+    def test_main_tinyproxy_cli_and_env(self, mock_run):
+        captured_bridge_configs = []
+
+        def run_side_effect(cmd, *args, **kwargs):
+            if "podman" in cmd and "images" in cmd:
+                return MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+            if len(cmd) >= 2 and cmd[0] == "podman" and cmd[1] == "run":
+                for idx, arg in enumerate(cmd):
+                    if arg == "-v" and idx + 1 < len(cmd):
+                        val = cmd[idx + 1]
+                        if f":{CONTAINER_PROXY_CONFIG}:ro" in val:
+                            host_cfg = Path(val.split(":", 1)[0])
+                            captured_bridge_configs.append(
+                                json.loads(host_cfg.read_text(encoding="utf-8"))
+                            )
+            return MagicMock(stdout="", returncode=0)
+
+        mock_run.side_effect = run_side_effect
+        fake_home = self.p_path / "fake_home"
+        fake_home.mkdir()
+
+        def get_podman_run_cmd():
+            for call_args in mock_run.call_args_list:
+                args_list = call_args[0][0]
+                if len(args_list) >= 2 and args_list[0] == "podman" and args_list[1] == "run":
+                    return args_list
+            return None
+
+        # Case 1: --tinyproxy with presets + machine.localhost:80
+        mock_run.reset_mock()
+        captured_bridge_configs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "acli.TinyproxyServer"
+        ) as mock_tp_cls:
+            tp_instance = MagicMock()
+            tp_instance.port = 18888
+            mock_tp_cls.return_value.__enter__.return_value = tp_instance
+            with patch(
+                "sys.argv",
+                [
+                    "acli",
+                    str(self.p_path),
+                    "--tinyproxy",
+                    "apt,github,npm,pypi,cargo,machine.localhost:80",
+                ],
+            ):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        tp_cfg = mock_tp_cls.call_args.args[0]
+        self.assertEqual(tp_cfg.connect_ports, (80, 443))
+        self.assertIn(r"^machine\.localhost$", tp_cfg.filter_patterns)
+        self.assertIn(r"^deb\.debian\.org$", tp_cfg.filter_patterns)
+        self.assertIn(r"^github\.com$", tp_cfg.filter_patterns)
+        self.assertIn(r"^registry\.npmjs\.org$", tp_cfg.filter_patterns)
+        self.assertIn(r"^pypi\.org$", tp_cfg.filter_patterns)
+        self.assertIn(r"^crates\.io$", tp_cfg.filter_patterns)
+
+        cmd = get_podman_run_cmd()
+        self.assertIn("--network=none", cmd)
+        self.assertIn("--http-proxy=false", cmd)
+        self.assertNotIn("--dns=none", cmd)
+        self.assertEqual(captured_bridge_configs[0]["no_proxy"], "127.0.0.1,::1")
+
+        # Case 2: bare --tinyproxy (no options -> unfiltered tinyproxy)
+        mock_run.reset_mock()
+        captured_bridge_configs.clear()
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "acli.TinyproxyServer"
+        ) as mock_tp_cls:
+            tp_instance = MagicMock()
+            tp_instance.port = 18889
+            mock_tp_cls.return_value.__enter__.return_value = tp_instance
+            with patch("sys.argv", ["acli", str(self.p_path), "--tinyproxy"]):
+                with patch("sys.exit") as mock_exit:
+                    main()
+                    mock_exit.assert_called_once_with(0)
+
+        tp_cfg = mock_tp_cls.call_args.args[0]
+        self.assertEqual(tp_cfg.filter_patterns, ())
+        self.assertEqual(tp_cfg.connect_ports, (443,))
+        self.assertEqual(captured_bridge_configs[0]["no_proxy"], "localhost,127.0.0.1,::1")
+
+        # Case 3: ACLI_TINYPROXY="true" and ACLI_TINYPROXY="apt,pypi" and ACLI_TINYPROXY="false"
+        mock_run.reset_mock()
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "acli.TinyproxyServer"
+        ) as mock_tp_cls:
+            tp_instance = MagicMock()
+            tp_instance.port = 18890
+            mock_tp_cls.return_value.__enter__.return_value = tp_instance
+            with patch.dict(os.environ, {"ACLI_TINYPROXY": "true"}):
+                with patch("sys.argv", ["acli", str(self.p_path)]):
+                    with patch("sys.exit") as mock_exit:
+                        main()
+                        mock_exit.assert_called_once_with(0)
+            self.assertEqual(mock_tp_cls.call_args.args[0].filter_patterns, ())
+
+        mock_run.reset_mock()
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "acli.TinyproxyServer"
+        ) as mock_tp_cls:
+            with patch.dict(os.environ, {"ACLI_TINYPROXY": "false"}):
+                with patch("sys.argv", ["acli", str(self.p_path)]):
+                    with patch("sys.exit") as mock_exit:
+                        main()
+                        mock_exit.assert_called_once_with(0)
+            mock_tp_cls.assert_not_called()
+            self.assertNotIn("--network=none", get_podman_run_cmd())
+
+    @patch("acli.subprocess.run")
+    def test_main_tinyproxy_errors_and_conflicts(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
+
+        # Mutual exclusion on CLI
+        with patch(
+            "sys.argv",
+            ["acli", str(self.p_path), "--proxy", "http://127.0.0.1:8080", "--tinyproxy"],
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 2)
+
+        # Mutual exclusion via env vars
+        with patch.dict(
+            os.environ,
+            {"ACLI_PROXY": "http://127.0.0.1:8080", "ACLI_TINYPROXY": "apt"},
+        ):
+            with patch("sys.argv", ["acli", str(self.p_path)]):
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 2)
+
+        # Unknown preset
+        with patch("sys.argv", ["acli", str(self.p_path), "--tinyproxy", "unknownpreset"]):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 2)
+
+        # Conflicting --container-opts
+        with patch(
+            "sys.argv",
+            [
+                "acli",
+                str(self.p_path),
+                "--tinyproxy",
+                "apt",
+                "--container-opts=--network=host",
+            ],
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 2)
+
+        # Missing tinyproxy binary exits with code 1
+        with patch("acli.TinyproxyServer.start", side_effect=FileNotFoundError("not found")):
+            with patch("sys.argv", ["acli", str(self.p_path), "--tinyproxy", "apt"]):
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 1)
+
+    @patch("acli.subprocess.run")
     def test_main_entrypoint_block(self, mock_run):
         mock_run.return_value = MagicMock(stdout="agcli-base latest\nheader line\n", returncode=0)
         acli_path = Path("/home/adam/Projekty/Python/acli/acli.py")
         with patch("sys.argv", ["acli", str(self.p_path)]):
             with patch("sys.exit"):
                 runpy.run_path(str(acli_path), run_name="__main__")
+
+
+class TestProxySupport(unittest.TestCase):
+    def test_parse_proxy_url_valid_cases(self):
+        cfg = parse_proxy_url("http://127.0.0.1:8080")
+        self.assertEqual(cfg.scheme, "http")
+        self.assertEqual(cfg.container_scheme, "http")
+        self.assertEqual(cfg.host, "127.0.0.1")
+        self.assertEqual(cfg.port, 8080)
+        self.assertEqual(cfg.userinfo, "")
+        self.assertEqual(cfg.container_host, "127.0.0.1")
+        self.assertIsNone(cfg.add_host)
+
+        # Shorthand without scheme defaults to http
+        cfg_short = parse_proxy_url("127.0.0.1:3128")
+        self.assertEqual(cfg_short.scheme, "http")
+        self.assertEqual(cfg_short.host, "127.0.0.1")
+        self.assertEqual(cfg_short.port, 3128)
+
+        # IPv6 shorthand and full URL
+        cfg_v6 = parse_proxy_url("[::1]:8080")
+        self.assertEqual(cfg_v6.host, "::1")
+        self.assertEqual(cfg_v6.port, 8080)
+        self.assertEqual(cfg_v6.container_host, "127.0.0.1")
+
+        # Default ports
+        self.assertEqual(parse_proxy_url("http://proxy.example.com/").port, 80)
+        self.assertEqual(parse_proxy_url("https://proxy.example.com").port, 443)
+        self.assertEqual(parse_proxy_url("socks5://proxy.example.com").port, 1080)
+        self.assertEqual(parse_proxy_url("socks4://proxy.example.com").port, 1080)
+
+        # Credentials preserved without re-encoding
+        cfg_auth = parse_proxy_url("http://user:p%40ss@proxy.example.com:8888")
+        self.assertEqual(cfg_auth.userinfo, "user:p%40ss")
+        self.assertEqual(cfg_auth.host, "proxy.example.com")
+        self.assertEqual(cfg_auth.port, 8888)
+
+        # HTTPS proxy hostname maps via --add-host, IP/localhost do not
+        cfg_https_host = parse_proxy_url("https://proxy.corp.local:8443")
+        self.assertEqual(cfg_https_host.container_host, "proxy.corp.local")
+        self.assertEqual(cfg_https_host.add_host, "proxy.corp.local:127.0.0.1")
+
+        cfg_https_localhost = parse_proxy_url("https://localhost:8443")
+        self.assertEqual(cfg_https_localhost.container_host, "localhost")
+        self.assertIsNone(cfg_https_localhost.add_host)
+
+        cfg_https_ip = parse_proxy_url("https://10.0.0.5:8443")
+        self.assertEqual(cfg_https_ip.container_host, "127.0.0.1")
+        self.assertIsNone(cfg_https_ip.add_host)
+
+        # SOCKS schemes upgrade to remote DNS variants under --network=none
+        self.assertEqual(parse_proxy_url("socks5://127.0.0.1:1080").container_scheme, "socks5h")
+        self.assertEqual(parse_proxy_url("socks5h://127.0.0.1:1080").container_scheme, "socks5h")
+        self.assertEqual(parse_proxy_url("socks4://127.0.0.1:1080").container_scheme, "socks4a")
+        self.assertEqual(parse_proxy_url("socks4a://127.0.0.1:1080").container_scheme, "socks4a")
+
+    def test_parse_proxy_url_invalid_cases(self):
+        invalid_urls = [
+            "",
+            "   ",
+            "ftp://127.0.0.1:21",
+            "http://",
+            "http://:8080",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080?foo=bar",
+            "http://127.0.0.1:8080#frag",
+            "http://bad host:8080",
+        ]
+        for url in invalid_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    parse_proxy_url(url)
+
+    def test_has_conflicting_network_opt(self):
+        self.assertTrue(has_conflicting_network_opt(["--network", "host"]))
+        self.assertTrue(has_conflicting_network_opt(["--network=host"]))
+        self.assertTrue(has_conflicting_network_opt(["--net", "bridge"]))
+        self.assertTrue(has_conflicting_network_opt(["--net=none"]))
+        self.assertTrue(has_conflicting_network_opt(["--http-proxy=true"]))
+        self.assertTrue(has_conflicting_network_opt(["--dns=1.1.1.1"]))
+        self.assertFalse(has_conflicting_network_opt(["-v", "/dev/fuse:/dev/fuse", "--ipc", "host"]))
+
+    def test_end_to_end_host_bridge_and_container_forwarder(self):
+        received_requests = []
+
+        class MockProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                received_requests.append(
+                    (self.path, self.headers.get("Proxy-Authorization"))
+                )
+                body = f"proxied:{self.path}".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), MockProxyHandler)
+        proxy_port = server.server_address[1]
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        try:
+            cfg = parse_proxy_url(f"http://bob:pw123@127.0.0.1:{proxy_port}")
+            with HostProxyBridge(cfg) as bridge:
+                self.assertEqual(bridge.temp_dir.stat().st_mode & 0o777, 0o700)
+                self.assertTrue(bridge.socket_path.exists())
+                self.assertTrue(bridge.forwarder_path.is_file())
+                self.assertTrue(bridge.config_path.is_file())
+
+                # Write a test config using the host-side socket path and a python probe command
+                probe_code = (
+                    "import json, os, urllib.request; "
+                    "req = urllib.request.Request('http://example.invalid/hello'); "
+                    "resp = urllib.request.urlopen(req, timeout=5).read().decode(); "
+                    "print(json.dumps({"
+                    "'body': resp, "
+                    "'HTTP_PROXY': os.environ.get('HTTP_PROXY'), "
+                    "'http_proxy': os.environ.get('http_proxy'), "
+                    "'HTTPS_PROXY': os.environ.get('HTTPS_PROXY'), "
+                    "'https_proxy': os.environ.get('https_proxy'), "
+                    "'ALL_PROXY': os.environ.get('ALL_PROXY'), "
+                    "'all_proxy': os.environ.get('all_proxy'), "
+                    "'NO_PROXY': os.environ.get('NO_PROXY'), "
+                    "'no_proxy': os.environ.get('no_proxy'), "
+                    "'NODE_USE_ENV_PROXY': os.environ.get('NODE_USE_ENV_PROXY')"
+                    "}))"
+                )
+                test_cfg_path = bridge.temp_dir / "test_config.json"
+                test_cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "socket": str(bridge.socket_path),
+                            "scheme": cfg.container_scheme,
+                            "host": cfg.container_host,
+                            "userinfo": cfg.userinfo,
+                            "exec": [sys.executable, "-c", probe_code],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                proc = subprocess.run(
+                    [sys.executable, str(bridge.forwarder_path), str(test_cfg_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                result = json.loads(proc.stdout.strip())
+                self.assertEqual(result["body"], "proxied:http://example.invalid/hello")
+                self.assertTrue(result["HTTP_PROXY"].startswith("http://bob:pw123@127.0.0.1:"))
+                for var in ("http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+                    self.assertEqual(result[var], result["HTTP_PROXY"])
+                self.assertEqual(result["NO_PROXY"], "localhost,127.0.0.1,::1")
+                self.assertEqual(result["no_proxy"], "localhost,127.0.0.1,::1")
+                self.assertEqual(result["NODE_USE_ENV_PROXY"], "1")
+                self.assertEqual(len(received_requests), 1)
+                self.assertEqual(received_requests[0][0], "http://example.invalid/hello")
+                # Basic base64("bob:pw123") == "Ym9iOnB3MTIz"
+                self.assertEqual(received_requests[0][1], "Basic Ym9iOnB3MTIz")
+                temp_dir_ref = bridge.temp_dir
+
+            self.assertFalse(temp_dir_ref.exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_host_bridge_half_close_and_concurrent_connections(self):
+        def handle_echo(conn):
+            try:
+                chunks = []
+                while True:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                conn.sendall(b"ECHO:" + b"".join(chunks))
+            finally:
+                conn.close()
+
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(16)
+        tcp_port = tcp_srv.getsockname()[1]
+        stop = threading.Event()
+
+        def accept_tcp():
+            while not stop.is_set():
+                try:
+                    c, _ = tcp_srv.accept()
+                except OSError:
+                    break
+                threading.Thread(target=handle_echo, args=(c,), daemon=True).start()
+
+        threading.Thread(target=accept_tcp, daemon=True).start()
+        try:
+            cfg = parse_proxy_url(f"http://127.0.0.1:{tcp_port}")
+            with HostProxyBridge(cfg) as bridge:
+                results = []
+
+                def worker(idx):
+                    payload = f"msg-{idx}".encode("utf-8")
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.connect(str(bridge.socket_path))
+                        s.sendall(payload)
+                        # Half-close write direction; server should still return response
+                        s.shutdown(socket.SHUT_WR)
+                        resp = b""
+                        while True:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            resp += chunk
+                        results.append((idx, resp))
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5)
+
+                self.assertEqual(len(results), 6)
+                for idx, resp in results:
+                    self.assertEqual(resp, f"ECHO:msg-{idx}".encode("utf-8"))
+        finally:
+            stop.set()
+            tcp_srv.close()
+
+
+class TestTinyproxySupport(unittest.TestCase):
+    def test_parse_tinyproxy_spec_empty(self):
+        cfg = parse_tinyproxy_spec("")
+        self.assertEqual(cfg.filter_patterns, ())
+        self.assertEqual(cfg.connect_ports, (443,))
+        self.assertEqual(cfg.allowed_hosts, ())
+
+    def test_parse_tinyproxy_spec_presets_and_domain_port(self):
+        cfg = parse_tinyproxy_spec("apt,github,npm,pypi,cargo,machine.localhost:80")
+        self.assertEqual(cfg.connect_ports, (80, 443))
+
+        def matches(host: str) -> bool:
+            return any(re.search(pat, host, re.IGNORECASE) for pat in cfg.filter_patterns)
+
+        # Allowed hosts across all requested sources + explicit domain
+        for host in (
+            "deb.debian.org",
+            "security.debian.org",
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "codeload.github.com",
+            "registry.npmjs.org",
+            "nodejs.org",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "crates.io",
+            "index.crates.io",
+            "static.crates.io",
+            "static.rust-lang.org",
+            "machine.localhost",
+        ):
+            with self.subTest(allowed=host):
+                self.assertTrue(matches(host))
+
+        # Disallowed lookalikes and arbitrary domains
+        for host in (
+            "evilgithub.com",
+            "github.com.evil.com",
+            "notpypi.org",
+            "other.localhost",
+            "example.com",
+        ):
+            with self.subTest(blocked=host):
+                self.assertFalse(matches(host))
+
+    def test_parse_tinyproxy_spec_custom_rules_and_all_presets(self):
+        # Single domain:port should only open that port
+        cfg_only = parse_tinyproxy_spec("machine.localhost:80")
+        self.assertEqual(cfg_only.connect_ports, (80,))
+        self.assertEqual(cfg_only.filter_patterns, (r"^machine\.localhost$",))
+
+        # Wildcard, IPv4, IPv6, single-label with port, http(s):// prefixes
+        cfg_custom = parse_tinyproxy_spec(
+            "*.internal.corp:8443,192.168.1.50:8080,[::1]:9000,llama:8081,http://plain.local,https://sec.local"
+        )
+        self.assertEqual(cfg_custom.connect_ports, (80, 443, 8080, 8081, 8443, 9000))
+        self.assertIn(r"\.internal\.corp$", cfg_custom.filter_patterns)
+        self.assertIn(r"^192\.168\.1\.50$", cfg_custom.filter_patterns)
+        self.assertIn(r"^::1$", cfg_custom.filter_patterns)
+        self.assertIn(r"^\[::1\]$", cfg_custom.filter_patterns)
+        self.assertIn(r"^llama$", cfg_custom.filter_patterns)
+        self.assertIn(r"^plain\.local$", cfg_custom.filter_patterns)
+        self.assertIn(r"^sec\.local$", cfg_custom.filter_patterns)
+
+        # Every declared preset parses cleanly
+        for preset_name in TINYPROXY_PRESETS:
+            with self.subTest(preset=preset_name):
+                p_cfg = parse_tinyproxy_spec(preset_name)
+                self.assertTrue(len(p_cfg.filter_patterns) > 0)
+                self.assertIn(443, p_cfg.connect_ports)
+
+    def test_parse_tinyproxy_spec_invalid_cases(self):
+        invalid_specs = [
+            ", ,",
+            "unknownpreset",
+            "apt,githbu",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:notaport",
+            "example.com/path",
+            "ftp://example.com:21",
+            "http://example.com/subpath",
+            "bad host.com:80",
+            "[::1",
+            "[::1]8080",
+            "..example.com",
+            "-bad.example.com",
+        ]
+        for spec in invalid_specs:
+            with self.subTest(spec=spec):
+                with self.assertRaises(ValueError):
+                    parse_tinyproxy_spec(spec)
+
+    def test_compute_no_proxy(self):
+        self.assertEqual(compute_no_proxy(("github.com",)), "localhost,127.0.0.1,::1")
+        self.assertEqual(compute_no_proxy(("machine.localhost",)), "127.0.0.1,::1")
+        self.assertEqual(compute_no_proxy(("localhost",)), "127.0.0.1,::1")
+        self.assertEqual(compute_no_proxy(("127.0.0.1",)), "localhost,::1")
+        self.assertEqual(compute_no_proxy(("::1",)), "localhost,127.0.0.1")
+        self.assertEqual(compute_no_proxy(("machine.localhost", "127.0.0.1", "::1")), "")
+
+    def test_build_tinyproxy_conf(self):
+        conf_filtered = build_tinyproxy_conf(
+            port=12345,
+            log_path=Path("/tmp/tp.log"),
+            connect_ports=(80, 443),
+            filter_path=Path("/tmp/filter"),
+        )
+        self.assertIn("Port 12345", conf_filtered)
+        self.assertIn("Listen 127.0.0.1", conf_filtered)
+        self.assertIn("Allow 127.0.0.1", conf_filtered)
+        self.assertIn("ConnectPort 80", conf_filtered)
+        self.assertIn("ConnectPort 443", conf_filtered)
+        self.assertIn('Filter "/tmp/filter"', conf_filtered)
+        self.assertIn("FilterDefaultDeny Yes", conf_filtered)
+        self.assertNotIn("PidFile", conf_filtered)
+        self.assertNotIn("User ", conf_filtered)
+
+        conf_unfiltered = build_tinyproxy_conf(
+            port=12345,
+            log_path=Path("/tmp/tp.log"),
+            connect_ports=(443,),
+            filter_path=None,
+        )
+        self.assertNotIn("Filter ", conf_unfiltered)
+        self.assertNotIn("FilterDefaultDeny", conf_unfiltered)
+
+    def test_tinyproxy_server_end_to_end_with_mock_binary(self):
+        # Create a mock tinyproxy executable that reads -d -c <conf>, listens on Port,
+        # and enforces Filter + FilterDefaultDeny Yes on HTTP proxy requests.
+        mock_tp_dir = Path(tempfile.mkdtemp(prefix="test-mock-tp-"))
+        self.addCleanup(shutil.rmtree, mock_tp_dir, True)
+        mock_tp_bin = mock_tp_dir / "tinyproxy"
+        mock_tp_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import re, signal, sys, urllib.parse\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "conf_path = sys.argv[sys.argv.index('-c') + 1]\n"
+            "port = None\n"
+            "filter_path = None\n"
+            "default_deny = False\n"
+            "for line in open(conf_path):\n"
+            "    line = line.strip()\n"
+            "    if line.startswith('Port '):\n"
+            "        port = int(line.split()[1])\n"
+            "    elif line.startswith('Filter '):\n"
+            "        filter_path = line.split(' ', 1)[1].strip('\"')\n"
+            "    elif line.startswith('FilterDefaultDeny '):\n"
+            "        default_deny = line.split()[1].lower() == 'yes'\n"
+            "patterns = [l.strip() for l in open(filter_path) if l.strip()] if filter_path else []\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        host = urllib.parse.urlsplit(self.path).hostname or ''\n"
+            "        allowed = (not default_deny) or any(re.search(p, host, re.I) for p in patterns)\n"
+            "        if not allowed:\n"
+            "            self.send_response(403)\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(b'Filtered')\n"
+            "            return\n"
+            "        body = f'tp-ok:{self.path}'.encode()\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "srv = HTTPServer(('127.0.0.1', port), Handler)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+            "srv.serve_forever()\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_tp_bin, 0o755)
+
+        tp_cfg = parse_tinyproxy_spec("apt,github,machine.localhost:80")
+        no_proxy = compute_no_proxy(tp_cfg.allowed_hosts)
+        self.assertEqual(no_proxy, "127.0.0.1,::1")
+
+        with TinyproxyServer(tp_cfg, binary=str(mock_tp_bin)) as tp:
+            tp_temp_dir = tp.temp_dir
+            self.assertTrue(tp.config_path.is_file())
+            self.assertTrue(tp.filter_path.is_file())
+            proxy_cfg = parse_proxy_url(f"http://127.0.0.1:{tp.port}")
+
+            with HostProxyBridge(proxy_cfg, no_proxy=no_proxy) as bridge:
+                probe_code = (
+                    "import json, os, urllib.error, urllib.request\n"
+                    "out = {'NO_PROXY': os.environ.get('NO_PROXY')}\n"
+                    "out['machine'] = urllib.request.urlopen('http://machine.localhost:80/ping', timeout=5).read().decode()\n"
+                    "out['apt'] = urllib.request.urlopen('http://deb.debian.org/debian/Release', timeout=5).read().decode()\n"
+                    "try:\n"
+                    "    urllib.request.urlopen('http://blocked.example.org/secret', timeout=5)\n"
+                    "    out['blocked'] = 200\n"
+                    "except urllib.error.HTTPError as e:\n"
+                    "    out['blocked'] = e.code\n"
+                    "print(json.dumps(out))\n"
+                )
+                test_cfg_path = bridge.temp_dir / "test_tp_config.json"
+                test_cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "socket": str(bridge.socket_path),
+                            "scheme": proxy_cfg.container_scheme,
+                            "host": proxy_cfg.container_host,
+                            "userinfo": "",
+                            "no_proxy": no_proxy,
+                            "exec": [sys.executable, "-c", probe_code],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [sys.executable, str(bridge.forwarder_path), str(test_cfg_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                result = json.loads(proc.stdout.strip())
+                self.assertEqual(result["NO_PROXY"], "127.0.0.1,::1")
+                self.assertEqual(result["machine"], "tp-ok:http://machine.localhost:80/ping")
+                self.assertEqual(result["apt"], "tp-ok:http://deb.debian.org/debian/Release")
+                self.assertEqual(result["blocked"], 403)
+
+        self.assertFalse(tp_temp_dir.exists())
+
+    def test_tinyproxy_server_failure_modes(self):
+        tp_cfg = parse_tinyproxy_spec("apt")
+        # Missing binary
+        with patch("acli.find_tinyproxy_binary", return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                TinyproxyServer(tp_cfg).start()
+
+        # Binary exits prematurely
+        fail_dir = Path(tempfile.mkdtemp(prefix="test-fail-tp-"))
+        self.addCleanup(shutil.rmtree, fail_dir, True)
+        fail_bin = fail_dir / "tinyproxy"
+        fail_bin.write_text("#!/bin/sh\necho 'bad config' >&2\nexit 1\n", encoding="utf-8")
+        os.chmod(fail_bin, 0o755)
+
+        srv = TinyproxyServer(tp_cfg, binary=str(fail_bin))
+        with self.assertRaises(RuntimeError) as cm:
+            srv.start()
+        self.assertIn("bad config", str(cm.exception))
+        self.assertIsNone(srv.temp_dir)
 
 
 if __name__ == "__main__":

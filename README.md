@@ -12,6 +12,7 @@
 - **Workspace Protection**: Mounts IDE configurations (`.vscode`, `.idea`) and `.envrc` as read-only.
 - **Secret Masking**: Automatically masks `.env*` files as 0-byte empty files inside the container (except `.env.acli`).
 - **Read-Only Tool Base**: Keeps global CLI configurations read-only while isolating session state per project.
+- **Forced Proxy Networking (`--proxy` / `--tinyproxy`)**: Isolates the container with `--network=none` and bridges traffic exclusively through a host-side Unix socket to your configured HTTP/HTTPS/SOCKS proxy (or an auto-launched `tinyproxy` allowlist instance), preventing any direct network or DNS bypass.
 
 ---
 
@@ -83,6 +84,8 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
 | `--persistence` | `ACLI_PERSISTENCE` | Session state and persistence storage scoping | `per-project` | `per-project`, `global` |
 | `--tools` | `ACLI_TOOLS` | Comma-separated agent CLI tool profiles to mount | `copilot,vibe,antigravity,claude,codex,cline,pi` | Any combination of `copilot`, `vibe`, `antigravity`, `claude`, `codex`, `cline`, `pi` |
 | `--memory` | `ACLI_MEMORY` | Container memory limit | `16G` | E.g., `4G`, `8G`, `16G`, `32G` |
+| `--proxy` | `ACLI_PROXY` | Force all container traffic through this proxy (`--network=none` + Unix socket bridge) and block all direct network access | *(disabled)* | `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://` URL or `host:port` (optional `user:pass@`) |
+| `--tinyproxy` | `ACLI_TINYPROXY` | Auto-launch `tinyproxy` on the host and force all container traffic through it with optional domain/source allowlisting | *(disabled)* | Bare `--tinyproxy` (unfiltered), or comma-separated presets (`apt`, `github`, `npm`, `pypi`, `cargo`, `go`, `docker`, `uv`, `rubygems`, `maven`, `nuget`, `anthropic`/`claude`, `openai`/`codex`, `mistral`/`vibe`, `google`, `copilot`, `huggingface`) and `domain[:port]` / `*.domain[:port]` / `ip[:port]` entries |
 | `--container-opts` | `ACLI_CONTAINER_OPTS` | Additional raw options forwarded to `podman run` | *(empty)* | Any valid `podman run` options string (e.g. `-v /dev/fuse:/dev/fuse`) |
 
 ### Gitignore Modes
@@ -133,6 +136,26 @@ The `--gitignore-mode` option controls how files and directories matched by `.gi
   uv run acli . --tools pi
   ```
   `acli` automatically forwards `LLAMA_BASE_URL`, `LLAMA_SERVER_URL`, `LLAMA_API_KEY`, and `HF_TOKEN` into the container and persists Pi's configuration (`~/.pi` containing `agent/auth.json`, `agent/models.json`, `agent/settings.json`, and sessions) either per-project under `~/.acli/projects/<slug>/pi/config` or globally under `~/.pi`.
+
+- **Forcing All Container Traffic Through a Proxy (No Direct Network Access):**
+  ```bash
+  # Route all traffic through a local HTTP proxy (works even for host 127.0.0.1 proxies)
+  uv run acli . --proxy http://127.0.0.1:8080
+
+  # Route all traffic through an authenticated or SOCKS5 proxy
+  uv run acli . --proxy socks5://127.0.0.1:1080
+  ```
+  When `--proxy` (or `ACLI_PROXY`) is set, the container runs with `--network=none` and `--http-proxy=false` so no direct TCP/UDP/DNS traffic can leave the container. `acli` exposes only a Unix domain socket bridged on the host to the configured proxy and starts an in-container loopback forwarder with `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (plus lowercase variants), `NO_PROXY=localhost,127.0.0.1,::1`, and `NODE_USE_ENV_PROXY=1`.
+
+- **Auto-Launching `tinyproxy` with Source & Domain/Port Allowlists:**
+  ```bash
+  # Allow only package downloads from apt, github, npm, pypi, cargo plus machine.localhost:80
+  uv run acli . --tinyproxy "apt,github,npm,pypi,cargo,machine.localhost:80"
+
+  # Launch tinyproxy without a domain allowlist filter (still enforces --network=none proxy-only access)
+  uv run acli . --tinyproxy
+  ```
+  Requires `tinyproxy` installed on the host. When allowlist options are supplied, `acli` generates a temporary `tinyproxy.conf` with `FilterDefaultDeny Yes` and `ConnectPort` limited to the required ports, routes all container traffic through it via the `--network=none` Unix socket bridge, and shuts down `tinyproxy` on container exit.
 
 - **Passing extra Podman runtime options:**
   ```bash
