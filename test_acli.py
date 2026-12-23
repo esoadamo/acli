@@ -18,19 +18,25 @@ from acli import (
     CONTAINER_PROXY_CONFIG,
     CONTAINER_PROXY_SCRIPT,
     CONTAINER_PROXY_SOCKET,
-    TINYPROXY_PRESETS,
     HostProxyBridge,
-    TinyproxyServer,
     build_pi_models_json,
-    build_tinyproxy_conf,
     compute_no_proxy,
     copy_with_cow_rsync_fallback,
     get_ignored_paths,
     has_conflicting_network_opt,
     main,
-    merge_tinyproxy_host_port,
     parse_pi_llama_url,
     parse_proxy_url,
+)
+from tinyproxy import (
+    CONTAINER_TINYPROXY_CONF,
+    CONTAINER_TINYPROXY_FILTER,
+    TINYPROXY_IMAGE,
+    TINYPROXY_PRESETS,
+    TinyproxyServer,
+    build_tinyproxy_conf,
+    ensure_tinyproxy_image,
+    merge_tinyproxy_host_port,
     parse_tinyproxy_spec,
 )
 
@@ -1543,8 +1549,8 @@ class TestMainFunction(unittest.TestCase):
                 main()
             self.assertEqual(cm.exception.code, 2)
 
-        # Missing tinyproxy binary exits with code 1
-        with patch("acli.TinyproxyServer.start", side_effect=FileNotFoundError("not found")):
+        # Failing to start tinyproxy container exits with code 1
+        with patch("acli.TinyproxyServer.start", side_effect=RuntimeError("build failed")):
             with patch("sys.argv", ["acli", str(self.p_path), "--tinyproxy", "apt"]):
                 with self.assertRaises(SystemExit) as cm:
                     main()
@@ -2020,52 +2026,93 @@ class TestTinyproxySupport(unittest.TestCase):
     def test_build_tinyproxy_conf(self):
         conf_filtered = build_tinyproxy_conf(
             port=12345,
-            log_path=Path("/tmp/tp.log"),
             connect_ports=(80, 443),
-            filter_path=Path("/tmp/filter"),
+            filter_path=CONTAINER_TINYPROXY_FILTER,
         )
         self.assertIn("Port 12345", conf_filtered)
         self.assertIn("Listen 127.0.0.1", conf_filtered)
         self.assertIn("Allow 127.0.0.1", conf_filtered)
         self.assertIn("ConnectPort 80", conf_filtered)
         self.assertIn("ConnectPort 443", conf_filtered)
-        self.assertIn('Filter "/tmp/filter"', conf_filtered)
+        self.assertIn(f'Filter "{CONTAINER_TINYPROXY_FILTER}"', conf_filtered)
         self.assertIn("FilterDefaultDeny Yes", conf_filtered)
+        self.assertNotIn("LogFile", conf_filtered)
         self.assertNotIn("PidFile", conf_filtered)
         self.assertNotIn("User ", conf_filtered)
 
         conf_unfiltered = build_tinyproxy_conf(
             port=12345,
-            log_path=Path("/tmp/tp.log"),
             connect_ports=(443,),
             filter_path=None,
         )
         self.assertNotIn("Filter ", conf_unfiltered)
         self.assertNotIn("FilterDefaultDeny", conf_unfiltered)
 
-    def test_tinyproxy_server_end_to_end_with_mock_binary(self):
-        # Create a mock tinyproxy executable that reads -d -c <conf>, listens on Port,
-        # and enforces Filter + FilterDefaultDeny Yes on HTTP proxy requests.
+    @patch("tinyproxy.subprocess.run")
+    def test_ensure_tinyproxy_image_present_and_build(self, mock_run):
+        # Image already exists -> only podman images check
+        mock_run.return_value = MagicMock(
+            stdout=f"REPOSITORY TAG IMAGE ID\n{TINYPROXY_IMAGE} latest abc123\n",
+            returncode=0,
+        )
+        ensure_tinyproxy_image(rebuild=False)
+        mock_run.assert_called_once_with(
+            ["podman", "images", "--filter", f"reference={TINYPROXY_IMAGE}"],
+            capture_output=True,
+            text=True,
+        )
+
+        # Image missing -> builds from alpine with apk add tinyproxy and commits
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            MagicMock(stdout="REPOSITORY TAG IMAGE ID\n", returncode=0),
+            MagicMock(returncode=0),  # rmi
+            MagicMock(returncode=0),  # podman run alpine apk add tinyproxy
+            MagicMock(returncode=0),  # podman commit
+            MagicMock(returncode=0),  # podman rm -f
+        ]
+        ensure_tinyproxy_image(rebuild=False)
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        run_cmd = cmds[2]
+        self.assertEqual(run_cmd[:2], ["podman", "run"])
+        self.assertIn("alpine", run_cmd)
+        self.assertTrue(any("apk add --no-cache tinyproxy" in arg for arg in run_cmd))
+        self.assertEqual(cmds[3][0:2], ["podman", "commit"])
+        self.assertEqual(cmds[3][-1], TINYPROXY_IMAGE)
+        self.assertEqual(cmds[4][:3], ["podman", "rm", "-f"])
+
+        # Build failure raises RuntimeError and still cleans up build container
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            MagicMock(stdout="REPOSITORY TAG IMAGE ID\n", returncode=0),
+            MagicMock(returncode=0),  # rmi
+            MagicMock(returncode=1),  # failed build
+            MagicMock(returncode=0),  # cleanup rm -f
+        ]
+        with self.assertRaises(RuntimeError):
+            ensure_tinyproxy_image(rebuild=True)
+        self.assertEqual(mock_run.call_args_list[-1].args[0][:3], ["podman", "rm", "-f"])
+
+    def test_tinyproxy_container_end_to_end_with_mock_podman(self):
+        # Intercept subprocess.Popen in tinyproxy.py to inspect the exact podman run command
+        # and execute a real Python mock tinyproxy server enforcing the mounted tinyproxy.conf
+        # and filter file over 127.0.0.1:<port>.
         mock_tp_dir = Path(tempfile.mkdtemp(prefix="test-mock-tp-"))
         self.addCleanup(shutil.rmtree, mock_tp_dir, True)
-        mock_tp_bin = mock_tp_dir / "tinyproxy"
-        mock_tp_bin.write_text(
-            f"#!{sys.executable}\n"
+        mock_tp_script = mock_tp_dir / "mock_tinyproxy.py"
+        mock_tp_script.write_text(
             "import re, signal, sys, urllib.parse\n"
             "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
-            "conf_path = sys.argv[sys.argv.index('-c') + 1]\n"
+            "conf_path, filter_host_path = sys.argv[1], sys.argv[2]\n"
             "port = None\n"
-            "filter_path = None\n"
             "default_deny = False\n"
             "for line in open(conf_path):\n"
             "    line = line.strip()\n"
             "    if line.startswith('Port '):\n"
             "        port = int(line.split()[1])\n"
-            "    elif line.startswith('Filter '):\n"
-            "        filter_path = line.split(' ', 1)[1].strip('\"')\n"
             "    elif line.startswith('FilterDefaultDeny '):\n"
             "        default_deny = line.split()[1].lower() == 'yes'\n"
-            "patterns = [l.strip() for l in open(filter_path) if l.strip()] if filter_path else []\n"
+            "patterns = [l.strip() for l in open(filter_host_path) if l.strip()] if filter_host_path else []\n"
             "class Handler(BaseHTTPRequestHandler):\n"
             "    def log_message(self, *a): pass\n"
             "    def do_GET(self):\n"
@@ -2086,79 +2133,125 @@ class TestTinyproxySupport(unittest.TestCase):
             "srv.serve_forever()\n",
             encoding="utf-8",
         )
-        os.chmod(mock_tp_bin, 0o755)
+
+        captured_podman_cmds = []
+        removed_containers = []
+        real_popen = subprocess.Popen
+        real_run = subprocess.run
+
+        def fake_popen(cmd, **kwargs):
+            if cmd[0] != "podman":
+                return real_popen(cmd, **kwargs)
+            captured_podman_cmds.append(cmd)
+            host_conf = ""
+            host_filter = ""
+            for idx, arg in enumerate(cmd):
+                if arg == "-v" and idx + 1 < len(cmd):
+                    val = cmd[idx + 1]
+                    if val.endswith(f":{CONTAINER_TINYPROXY_CONF}:ro"):
+                        host_conf = val.split(":", 1)[0]
+                    elif val.endswith(f":{CONTAINER_TINYPROXY_FILTER}:ro"):
+                        host_filter = val.split(":", 1)[0]
+            return real_popen([sys.executable, str(mock_tp_script), host_conf, host_filter], **kwargs)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["podman", "rm", "-f"]:
+                removed_containers.append(cmd[3])
+                return MagicMock(returncode=0, stdout="")
+            return real_run(cmd, **kwargs)
 
         tp_cfg = parse_tinyproxy_spec("apt,github,machine.localhost:80")
         no_proxy = compute_no_proxy(tp_cfg.allowed_hosts)
         self.assertEqual(no_proxy, "127.0.0.1,::1")
 
-        with TinyproxyServer(tp_cfg, binary=str(mock_tp_bin)) as tp:
-            tp_temp_dir = tp.temp_dir
-            self.assertTrue(tp.config_path.is_file())
-            self.assertTrue(tp.filter_path.is_file())
-            proxy_cfg = parse_proxy_url(f"http://127.0.0.1:{tp.port}")
+        with patch("tinyproxy.ensure_tinyproxy_image") as mock_ensure, patch(
+            "tinyproxy.subprocess.Popen", side_effect=fake_popen
+        ), patch("tinyproxy.subprocess.run", side_effect=fake_run):
+            with TinyproxyServer(tp_cfg) as tp:
+                mock_ensure.assert_called_once_with(image=TINYPROXY_IMAGE, rebuild=False)
+                tp_temp_dir = tp.temp_dir
+                tp_container_name = tp.container_name
+                self.assertTrue(tp.config_path.is_file())
+                self.assertTrue(tp.filter_path.is_file())
 
-            with HostProxyBridge(proxy_cfg, no_proxy=no_proxy) as bridge:
-                probe_code = (
-                    "import json, os, urllib.error, urllib.request\n"
-                    "out = {'NO_PROXY': os.environ.get('NO_PROXY')}\n"
-                    "out['machine'] = urllib.request.urlopen('http://machine.localhost:80/ping', timeout=5).read().decode()\n"
-                    "out['apt'] = urllib.request.urlopen('http://deb.debian.org/debian/Release', timeout=5).read().decode()\n"
-                    "try:\n"
-                    "    urllib.request.urlopen('http://blocked.example.org/secret', timeout=5)\n"
-                    "    out['blocked'] = 200\n"
-                    "except urllib.error.HTTPError as e:\n"
-                    "    out['blocked'] = e.code\n"
-                    "print(json.dumps(out))\n"
+                # Verify hardened Alpine container flags
+                podman_cmd = captured_podman_cmds[0]
+                self.assertEqual(podman_cmd[:3], ["podman", "run", "--rm"])
+                self.assertIn("--network=host", podman_cmd)
+                self.assertIn("--cap-drop=ALL", podman_cmd)
+                self.assertIn("--security-opt=no-new-privileges", podman_cmd)
+                self.assertIn("--read-only", podman_cmd)
+                self.assertIn("65534:65534", podman_cmd)
+                self.assertEqual(
+                    podman_cmd[-5:],
+                    [TINYPROXY_IMAGE, "tinyproxy", "-d", "-c", CONTAINER_TINYPROXY_CONF],
                 )
-                test_cfg_path = bridge.temp_dir / "test_tp_config.json"
-                test_cfg_path.write_text(
-                    json.dumps(
-                        {
-                            "socket": str(bridge.socket_path),
-                            "scheme": proxy_cfg.container_scheme,
-                            "host": proxy_cfg.container_host,
-                            "userinfo": "",
-                            "no_proxy": no_proxy,
-                            "exec": [sys.executable, "-c", probe_code],
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                proc = subprocess.run(
-                    [sys.executable, str(bridge.forwarder_path), str(test_cfg_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                result = json.loads(proc.stdout.strip())
-                self.assertEqual(result["NO_PROXY"], "127.0.0.1,::1")
-                self.assertEqual(result["machine"], "tp-ok:http://machine.localhost:80/ping")
-                self.assertEqual(result["apt"], "tp-ok:http://deb.debian.org/debian/Release")
-                self.assertEqual(result["blocked"], 403)
+                # Config file inside container must reference in-container filter path
+                conf_text = tp.config_path.read_text(encoding="utf-8")
+                self.assertIn(f'Filter "{CONTAINER_TINYPROXY_FILTER}"', conf_text)
 
-        self.assertFalse(tp_temp_dir.exists())
+                proxy_cfg = parse_proxy_url(f"http://127.0.0.1:{tp.port}")
+
+                with HostProxyBridge(proxy_cfg, no_proxy=no_proxy) as bridge:
+                    probe_code = (
+                        "import json, os, urllib.error, urllib.request\n"
+                        "out = {'NO_PROXY': os.environ.get('NO_PROXY')}\n"
+                        "out['machine'] = urllib.request.urlopen('http://machine.localhost:80/ping', timeout=5).read().decode()\n"
+                        "out['apt'] = urllib.request.urlopen('http://deb.debian.org/debian/Release', timeout=5).read().decode()\n"
+                        "try:\n"
+                        "    urllib.request.urlopen('http://blocked.example.org/secret', timeout=5)\n"
+                        "    out['blocked'] = 200\n"
+                        "except urllib.error.HTTPError as e:\n"
+                        "    out['blocked'] = e.code\n"
+                        "print(json.dumps(out))\n"
+                    )
+                    test_cfg_path = bridge.temp_dir / "test_tp_config.json"
+                    test_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "socket": str(bridge.socket_path),
+                                "scheme": proxy_cfg.container_scheme,
+                                "host": proxy_cfg.container_host,
+                                "userinfo": "",
+                                "no_proxy": no_proxy,
+                                "exec": [sys.executable, "-c", probe_code],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, str(bridge.forwarder_path), str(test_cfg_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    result = json.loads(proc.stdout.strip())
+                    self.assertEqual(result["NO_PROXY"], "127.0.0.1,::1")
+                    self.assertEqual(result["machine"], "tp-ok:http://machine.localhost:80/ping")
+                    self.assertEqual(result["apt"], "tp-ok:http://deb.debian.org/debian/Release")
+                    self.assertEqual(result["blocked"], 403)
+
+            self.assertEqual(removed_containers, [tp_container_name])
+            self.assertFalse(tp_temp_dir.exists())
 
     def test_tinyproxy_server_failure_modes(self):
         tp_cfg = parse_tinyproxy_spec("apt")
-        # Missing binary
-        with patch("acli.find_tinyproxy_binary", return_value=None):
-            with self.assertRaises(FileNotFoundError):
-                TinyproxyServer(tp_cfg).start()
 
-        # Binary exits prematurely
-        fail_dir = Path(tempfile.mkdtemp(prefix="test-fail-tp-"))
-        self.addCleanup(shutil.rmtree, fail_dir, True)
-        fail_bin = fail_dir / "tinyproxy"
-        fail_bin.write_text("#!/bin/sh\necho 'bad config' >&2\nexit 1\n", encoding="utf-8")
-        os.chmod(fail_bin, 0o755)
+        # Premature container exit surfaces log output and cleans up temp dir
+        real_popen = subprocess.Popen
 
-        srv = TinyproxyServer(tp_cfg, binary=str(fail_bin))
-        with self.assertRaises(RuntimeError) as cm:
-            srv.start()
-        self.assertIn("bad config", str(cm.exception))
-        self.assertIsNone(srv.temp_dir)
+        def failing_popen(cmd, **kwargs):
+            return real_popen(["sh", "-c", "echo 'bad config' >&2; exit 1"], **kwargs)
+
+        with patch("tinyproxy.ensure_tinyproxy_image"), patch(
+            "tinyproxy.subprocess.Popen", side_effect=failing_popen
+        ):
+            srv = TinyproxyServer(tp_cfg)
+            with self.assertRaises(RuntimeError) as cm:
+                srv.start()
+            self.assertIn("bad config", str(cm.exception))
+            self.assertIsNone(srv.temp_dir)
 
     def test_parse_pi_llama_url_and_build_models_json(self):
         self.assertEqual(

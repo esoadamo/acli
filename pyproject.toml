@@ -8,3 +8,6 @@ dependencies = []
 
 [project.scripts]
 acli = "acli:main"
+
+[tool.setuptools]
+py-modules = ["acli", "tinyproxy"]

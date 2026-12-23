@@ -85,7 +85,7 @@ The base dev environment container image (`agcli-base`) comes pre-installed with
 | `--tools` | `ACLI_TOOLS` | Comma-separated agent CLI tool profiles to mount | `copilot,vibe,antigravity,claude,codex,cline,pi` | Any combination of `copilot`, `vibe`, `antigravity`, `claude`, `codex`, `cline`, `pi` |
 | `--memory` | `ACLI_MEMORY` | Container memory limit | `16G` | E.g., `4G`, `8G`, `16G`, `32G` |
 | `--proxy` | `ACLI_PROXY` | Force all container traffic through this proxy (`--network=none` + Unix socket bridge) and block all direct network access | *(disabled)* | `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://` URL or `host:port` (optional `user:pass@`) |
-| `--tinyproxy` | `ACLI_TINYPROXY` | Auto-launch `tinyproxy` on the host and force all container traffic through it with optional domain/source allowlisting | *(disabled)* | Bare `--tinyproxy` (unfiltered), or comma-separated presets (`apt`, `github`, `npm`, `pypi`, `cargo`, `go`, `docker`, `uv`, `rubygems`, `maven`, `nuget`, `anthropic`/`claude`, `openai`/`codex`, `mistral`/`vibe`, `google`, `copilot`, `huggingface`) and `domain[:port]` / `*.domain[:port]` / `ip[:port]` entries |
+| `--tinyproxy` | `ACLI_TINYPROXY` | Auto-launch a containerized Alpine `tinyproxy` sidecar (`agcli-tinyproxy`) and force all container traffic through it with optional domain/source allowlisting (no host `tinyproxy` install required) | *(disabled)* | Bare `--tinyproxy` (unfiltered), or comma-separated presets (`apt`, `github`, `npm`, `pypi`, `cargo`, `go`, `docker`, `uv`, `rubygems`, `maven`, `nuget`, `anthropic`/`claude`, `openai`/`codex`, `mistral`/`vibe`, `google`, `copilot`, `huggingface`) and `domain[:port]` / `*.domain[:port]` / `ip[:port]` entries |
 | `--pi-llama-url` | `ACLI_PI_LLAMA_URL` | Mount a read-only in-container `~/.pi/agent/models.json` for `pi.dev` pointing its `ollama` provider (`openai-completions`, model `llama-model`) at this base URL | *(disabled)* | Any `http://` or `https://` base URL (e.g. `http://machine.localhost:80/v1`) |
 | `--container-opts` | `ACLI_CONTAINER_OPTS` | Additional raw options forwarded to `podman run` | *(empty)* | Any valid `podman run` options string (e.g. `-v /dev/fuse:/dev/fuse`) |
 
@@ -160,7 +160,7 @@ The `--gitignore-mode` option controls how files and directories matched by `.gi
   # Launch tinyproxy without a domain allowlist filter (still enforces --network=none proxy-only access)
   uv run acli . --tinyproxy
   ```
-  Requires `tinyproxy` installed on the host. When allowlist options are supplied, `acli` generates a temporary `tinyproxy.conf` with `FilterDefaultDeny Yes` and `ConnectPort` limited to the required ports, routes all container traffic through it via the `--network=none` Unix socket bridge, and shuts down `tinyproxy` on container exit.
+  No host `tinyproxy` installation is required — `acli` automatically builds and caches an `agcli-tinyproxy` Alpine image (`apk add --no-cache tinyproxy`) and runs a hardened read-only sidecar container (`--cap-drop=ALL`, `--user 65534:65534`, `--read-only`). When allowlist options are supplied, `acli` mounts a read-only `tinyproxy.conf` with `FilterDefaultDeny Yes` and `ConnectPort` limited to the required ports, routes all dev-container traffic through it via the `--network=none` Unix socket bridge, and stops/removes the sidecar container on exit.
 
 - **Passing extra Podman runtime options:**
   ```bash
